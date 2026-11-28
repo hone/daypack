@@ -7,10 +7,16 @@ pub mod cnb;
 /// Typed error hierarchy for `daypack`.
 pub mod error;
 pub(crate) mod fsutil;
+/// Container runtime trait seam and rootless Podman driver.
+pub mod runtime;
 /// Host filesystem storage for project state and immutable content-addressed shared layers.
 pub mod store;
 
 pub use error::{DaypackError, Result};
+pub use runtime::{
+    ContainerOutput, ContainerRuntime, ContainerSpec, ContainerStdio, MountKind, MountSpec,
+    PodmanRuntime,
+};
 pub use store::{
     LaunchLayerMount, LayerBacking, ProjectLock, ProjectManifest, ProjectPaths, ShareMode,
     SharedCandidate, Store,
