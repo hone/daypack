@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+platform_dir="${CNB_PLATFORM_DIR:-$1}"
+plan_path="${CNB_BUILD_PLAN_PATH:-$2}"
+
+version="1.7.1"
+if [[ -f ".jq-version" ]]; then
+  version="$(tr -d '[:space:]' < .jq-version)"
+elif [[ -n "${TOY_JQ_VERSION:-}" ]]; then
+  version="${TOY_JQ_VERSION}"
+elif [[ -f "${platform_dir}/env/TOY_JQ_VERSION" ]]; then
+  version="$(tr -d '[:space:]' < "${platform_dir}/env/TOY_JQ_VERSION")"
+fi
+
+cat > "${plan_path}" <<EOF
+[[provides]]
+name = "jq"
+
+[[requires]]
+name = "jq"
+
+[requires.metadata]
+version = "${version}"
+EOF

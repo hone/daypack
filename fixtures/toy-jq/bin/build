@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+layers_dir="${CNB_LAYERS_DIR:-$1}"
+platform_dir="${CNB_PLATFORM_DIR:-$2}"
+bp_plan_path="${CNB_BP_PLAN_PATH:-$3}"
+
+version="$(sed -n 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "${bp_plan_path}" | head -n 1)"
+version="${version:-1.7.1}"
+
+layer_toml="${layers_dir}/jq.toml"
+layer_dir="${layers_dir}/jq"
+
+cached_version=""
+if [[ -f "${layer_toml}" ]]; then
+  cached_version="$(sed -n 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "${layer_toml}" | head -n 1)"
+fi
+
+cat > "${layer_toml}" <<EOF
+[types]
+launch = true
+cache = false
+
+[metadata]
+version = "${version}"
+daypack_share = true
+EOF
+
+if [[ "${cached_version}" == "${version}" ]]; then
+  echo "[toy-jq] reusing jq ${version}"
+  exit 0
+fi
+
+echo "[toy-jq] installing jq ${version}"
+rm -rf "${layer_dir}"
+mkdir -p "${layer_dir}/bin"
+
+arch="$(uname -m)"
+case "${arch}" in
+  x86_64)  jq_arch="amd64" ;;
+  aarch64) jq_arch="arm64" ;;
+  *) echo "[toy-jq] unsupported arch: ${arch}" >&2; exit 1 ;;
+esac
+
+local_bin="${TOY_JQ_LOCAL_BIN:-}"
+if [[ -z "${local_bin}" && -f "${platform_dir}/env/TOY_JQ_LOCAL_BIN" ]]; then
+  local_bin="$(tr -d '\r\n' < "${platform_dir}/env/TOY_JQ_LOCAL_BIN")"
+fi
+
+if [[ -n "${local_bin}" ]]; then
+  cp "${local_bin}" "${layer_dir}/bin/jq"
+else
+  curl -fsSL "https://github.com/jqlang/jq/releases/download/jq-${version}/jq-linux-${jq_arch}" \
+    -o "${layer_dir}/bin/jq"
+fi
+
+chmod 0755 "${layer_dir}" "${layer_dir}/bin" "${layer_dir}/bin/jq"

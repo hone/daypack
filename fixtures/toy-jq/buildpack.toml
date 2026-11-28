@@ -1,0 +1,6 @@
+api = "0.12"
+
+[buildpack]
+id = "hone/toy-jq"
+version = "0.1.0"
+name = "Toy jq Dev Buildpack (daypack 005 spike fixture)"
