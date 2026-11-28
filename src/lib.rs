@@ -7,12 +7,17 @@ pub mod cnb;
 /// Typed error hierarchy for `daypack`.
 pub mod error;
 pub(crate) mod fsutil;
+/// CNB lifecycle orchestrator (5 build phases + `launch`, `inspect`, and `clean`).
+pub mod lifecycle;
 /// Container runtime trait seam and rootless Podman driver.
 pub mod runtime;
 /// Host filesystem storage for project state and immutable content-addressed shared layers.
 pub mod store;
 
 pub use error::{DaypackError, Result};
+pub use lifecycle::{
+    BuildOptions, BuildReport, Daypack, InspectReport, LayerOutcome, LayerReport, PhaseTimings,
+};
 pub use runtime::{
     ContainerOutput, ContainerRuntime, ContainerSpec, ContainerStdio, MountKind, MountSpec,
     PodmanRuntime,
