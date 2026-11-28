@@ -1,0 +1,12 @@
+[package]
+name = "daypack"
+version = "0.1.0"
+edition = "2024"
+description = "CNB dev inner-loop platform with shared OCI /layers"
+
+[dependencies]
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
+thiserror = "2"
+toml = "0.8"
