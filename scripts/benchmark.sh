@@ -14,8 +14,22 @@ else
 fi
 
 echo "=== 2. Build release daypack binary ==="
-cargo build --release --manifest-path "${DAYPACK_ROOT}/Cargo.toml"
-DAYPACK_BIN="${DAYPACK_ROOT}/target/release/daypack"
+MUSL_TARGET="$(uname -m)-unknown-linux-musl"
+BUILD_TARGET="${DAYPACK_TARGET:-}"
+if [[ -z "${BUILD_TARGET}" ]] && command -v rustup >/dev/null 2>&1 \
+   && rustup target list --installed 2>/dev/null | grep -Fxq "${MUSL_TARGET}"; then
+  BUILD_TARGET="${MUSL_TARGET}"
+fi
+
+if [[ -n "${BUILD_TARGET}" ]]; then
+  echo "Building static target: ${BUILD_TARGET}"
+  cargo build --release --target "${BUILD_TARGET}" --manifest-path "${DAYPACK_ROOT}/Cargo.toml"
+  DAYPACK_BIN="${DAYPACK_ROOT}/target/${BUILD_TARGET}/release/daypack"
+else
+  echo "Building host release binary (install ${MUSL_TARGET} via rustup for cross-distro static builds)"
+  cargo build --release --manifest-path "${DAYPACK_ROOT}/Cargo.toml"
+  DAYPACK_BIN="${DAYPACK_ROOT}/target/release/daypack"
+fi
 
 WORK_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/daypack-bench.XXXXXX")"
 PRE_IMAGES_FILE="${WORK_ROOT}/pre-existing-images.txt"
