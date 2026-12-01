@@ -1,9 +1,8 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::IsTerminal;
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{DaypackError, Result};
@@ -79,6 +78,11 @@ pub struct ContainerOutput {
     pub stderr: String,
 }
 
+/// Normalizes a local OCI image reference by stripping an implicit `:latest` tag.
+pub fn normalize_image_ref(reference: &str) -> &str {
+    reference.strip_suffix(":latest").unwrap_or(reference)
+}
+
 /// Abstraction over the container runtime (`podman` in production, fake in contract tests).
 pub trait ContainerRuntime: Send + Sync {
     /// Executes a container described by `spec` and returns its exit status and captured output.
@@ -87,8 +91,12 @@ pub trait ContainerRuntime: Send + Sync {
     /// Builds a single-layer `FROM scratch` OCI image from `layer_dir` tagged as `image_ref`.
     fn build_layer_image(&self, layer_dir: &Path, image_ref: &str) -> Result<()>;
 
-    /// Returns `true` if `image_ref` already exists in local container image storage.
-    fn image_exists(&self, image_ref: &str) -> Result<bool>;
+    /// Returns the subset of `image_refs` that currently exist in local container image storage,
+    /// normalized via [`normalize_image_ref`].
+    ///
+    /// Implementations should batch lookups into a single runtime call (e.g., `podman image inspect`)
+    /// and avoid spawning a subprocess when `image_refs` is empty.
+    fn existing_images(&self, image_refs: &[String]) -> Result<BTreeSet<String>>;
 }
 
 /// Rootless Podman implementation of [`ContainerRuntime`].
@@ -176,6 +184,19 @@ impl PodmanRuntime {
         args.extend(spec.args.iter().cloned());
         Ok(args)
     }
+    /// Renders the exact `podman image inspect` CLI argument vector for `image_refs`
+    /// (pure helper for diagnostics/testing).
+    pub fn build_inspect_images_args(image_refs: &[String]) -> Vec<String> {
+        let mut args = Vec::with_capacity(image_refs.len() + 4);
+        args.extend([
+            "image".to_string(),
+            "inspect".to_string(),
+            "--format".to_string(),
+            "{{range .RepoTags}}{{.}}{{\"\\n\"}}{{end}}".to_string(),
+        ]);
+        args.extend(image_refs.iter().cloned());
+        args
+    }
 }
 
 impl Default for PodmanRuntime {
@@ -201,7 +222,7 @@ impl ContainerRuntime for PodmanRuntime {
                     .status()
                     .map_err(fsutil::io_err(&self.binary))?;
                 Ok(ContainerOutput {
-                    exit_code: status_exit_code(status),
+                    exit_code: fsutil::status_exit_code(status),
                     stdout: String::new(),
                     stderr: String::new(),
                 })
@@ -214,7 +235,7 @@ impl ContainerRuntime for PodmanRuntime {
                     .status()
                     .map_err(fsutil::io_err(&self.binary))?;
                 Ok(ContainerOutput {
-                    exit_code: status_exit_code(status),
+                    exit_code: fsutil::status_exit_code(status),
                     stdout: String::new(),
                     stderr: String::new(),
                 })
@@ -222,7 +243,7 @@ impl ContainerRuntime for PodmanRuntime {
             ContainerStdio::Capture => {
                 let output = cmd.output().map_err(fsutil::io_err(&self.binary))?;
                 Ok(ContainerOutput {
-                    exit_code: status_exit_code(output.status),
+                    exit_code: fsutil::status_exit_code(output.status),
                     stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
                     stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
                 })
@@ -256,29 +277,70 @@ impl ContainerRuntime for PodmanRuntime {
         if !output.status.success() {
             return Err(DaypackError::ContainerFailed {
                 command: format!("podman build {image_ref}"),
-                exit_code: Some(status_exit_code(output.status)),
+                exit_code: Some(fsutil::status_exit_code(output.status)),
                 stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
             });
         }
         Ok(())
     }
 
-    fn image_exists(&self, image_ref: &str) -> Result<bool> {
-        let output = Command::new(&self.binary)
-            .args(["image", "exists", image_ref])
-            .output()
-            .map_err(fsutil::io_err(&self.binary))?;
+    fn existing_images(&self, image_refs: &[String]) -> Result<BTreeSet<String>> {
+        if image_refs.is_empty() {
+            return Ok(BTreeSet::new());
+        }
 
-        match output.status.code() {
-            Some(0) => Ok(true),
-            Some(1) => Ok(false),
-            code => Err(DaypackError::ContainerFailed {
-                command: format!("podman image exists {image_ref}"),
-                exit_code: code.or_else(|| Some(status_exit_code(output.status))),
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            }),
+        const INSPECT_CHUNK_SIZE: usize = 256;
+        let mut found = BTreeSet::new();
+
+        for chunk in image_refs.chunks(INSPECT_CHUNK_SIZE) {
+            let args = Self::build_inspect_images_args(chunk);
+            let output = Command::new(&self.binary)
+                .args(&args)
+                .output()
+                .map_err(fsutil::io_err(&self.binary))?;
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                if !is_only_missing_image_errors(&stderr) {
+                    return Err(DaypackError::ContainerFailed {
+                        command: "podman image inspect".to_string(),
+                        exit_code: Some(fsutil::status_exit_code(output.status)),
+                        stderr: stderr.into_owned(),
+                    });
+                }
+            }
+
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for raw_line in stdout.lines() {
+                let line = raw_line.trim();
+                if line.is_empty() || line.starts_with("<none>") {
+                    continue;
+                }
+                found.insert(normalize_image_ref(line).to_string());
+            }
+        }
+
+        Ok(found)
+    }
+}
+
+fn is_only_missing_image_errors(stderr: &str) -> bool {
+    let mut saw_line = false;
+    for raw in stderr.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        saw_line = true;
+        let lower = line.to_ascii_lowercase();
+        let is_missing = lower.contains("image not known")
+            || lower.contains("no such image")
+            || lower.contains("unable to find image");
+        if !is_missing {
+            return false;
         }
     }
+    saw_line
 }
 
 fn reject_comma_in_mount(value: &str, label: &str) -> Result<()> {
@@ -288,16 +350,6 @@ fn reject_comma_in_mount(value: &str, label: &str) -> Result<()> {
         )));
     }
     Ok(())
-}
-
-fn status_exit_code(status: ExitStatus) -> i32 {
-    if let Some(code) = status.code() {
-        code
-    } else if let Some(sig) = status.signal() {
-        128 + sig
-    } else {
-        1
-    }
 }
 
 struct TempFileGuard(PathBuf);
@@ -394,5 +446,68 @@ mod tests {
         };
         let err = PodmanRuntime::build_run_args(&spec, false).unwrap_err();
         assert!(matches!(err, DaypackError::InvalidConfig(_)));
+    }
+
+    #[test]
+    fn normalize_image_ref_strips_only_trailing_latest() {
+        assert_eq!(
+            normalize_image_ref("localhost/cnb-layer/deadbeef:latest"),
+            "localhost/cnb-layer/deadbeef"
+        );
+        assert_eq!(
+            normalize_image_ref("localhost/cnb-layer/deadbeef"),
+            "localhost/cnb-layer/deadbeef"
+        );
+        assert_eq!(
+            normalize_image_ref("localhost/cnb-layer/deadbeef:1.7"),
+            "localhost/cnb-layer/deadbeef:1.7"
+        );
+    }
+
+    #[test]
+    fn build_inspect_images_args_formats_inspect_template_and_refs() {
+        let refs = vec![
+            "localhost/cnb-layer/aaa".to_string(),
+            "localhost/cnb-layer/bbb".to_string(),
+        ];
+        let args = PodmanRuntime::build_inspect_images_args(&refs);
+        assert_eq!(
+            args,
+            vec![
+                "image",
+                "inspect",
+                "--format",
+                "{{range .RepoTags}}{{.}}{{\"\\n\"}}{{end}}",
+                "localhost/cnb-layer/aaa",
+                "localhost/cnb-layer/bbb",
+            ]
+        );
+    }
+
+    #[test]
+    fn existing_images_with_empty_slice_skips_binary_invocation() {
+        let rt = PodmanRuntime::with_binary("/nonexistent/podman-should-not-run");
+        let found = rt.existing_images(&[]).unwrap();
+        assert!(found.is_empty());
+    }
+
+    #[test]
+    fn missing_image_stderr_classifier_accepts_partial_misses_and_rejects_daemon_errors() {
+        assert!(is_only_missing_image_errors(
+            "Error: localhost/cnb-layer/abc: image not known\n"
+        ));
+        assert!(is_only_missing_image_errors(
+            "Error: No such image: localhost/cnb-layer/abc\nError: localhost/cnb-layer/def: image not known\n"
+        ));
+        assert!(!is_only_missing_image_errors(""));
+        assert!(!is_only_missing_image_errors(
+            "Error: cannot connect to Podman socket: permission denied\n"
+        ));
+        assert!(!is_only_missing_image_errors(
+            "Error: storage driver not found\n"
+        ));
+        assert!(!is_only_missing_image_errors(
+            "Error: config file not found\n"
+        ));
     }
 }

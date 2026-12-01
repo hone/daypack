@@ -1,21 +1,27 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::cnb::{
-    self, AnalyzedRunImage, AnalyzedToml, BuildpackRef, CliBuildOverrides, GroupToml,
-    LaunchBuildpackMetadata, LaunchMetadataToml, LayerToml, PlanToml, TargetData,
+    self, AnalyzedBuildpackMetadata, AnalyzedLayerMetadata, AnalyzedLayersMetadata,
+    AnalyzedRunImage, AnalyzedToml, BuildpackRef, CliBuildOverrides, GroupToml,
+    LaunchBuildpackMetadata, LaunchMetadataToml, LayerToml, TargetData,
+};
+use crate::creator::{
+    CONTAINER_CACHE_DIR, CONTAINER_DAYPACK_PATH, SHARED_LAYERS_FILENAME, SharedLayerEntry,
+    SharedLayersToml,
 };
 use crate::error::{DaypackError, Result};
 use crate::fsutil;
-use crate::runtime::{ContainerRuntime, ContainerSpec, ContainerStdio, MountKind, MountSpec};
+use crate::runtime::{self, ContainerRuntime, ContainerSpec, ContainerStdio, MountKind, MountSpec};
 use crate::store::{
-    LaunchLayerMount, LayerBacking, ProjectManifest, ProjectPaths, ShareMode, Store,
+    LaunchLayerMount, LayerBacking, ProjectManifest, ProjectPaths, ShareMode, SharedLayer, Store,
 };
 
-static PLATFORM_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Options passed to [`Daypack::build`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,7 +32,7 @@ pub struct BuildOptions {
     pub overrides: CliBuildOverrides,
     /// Layer sharing strategy (`off`, `bind`, or `image`).
     pub share_mode: ShareMode,
-    /// When `true`, capture `detector`/`builder` stdout/stderr silently instead of streaming live.
+    /// When `true`, capture `creator-lite` stdout/stderr silently instead of streaming live.
     pub quiet: bool,
 }
 
@@ -52,17 +58,13 @@ pub struct LayerReport {
     pub backing: LayerBacking,
 }
 
-/// Wall-clock duration breakdown across the 5 CNB build phases.
+/// Wall-clock duration breakdown across `daypack build` phases.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PhaseTimings {
-    /// Phase 1 (`analyze`) host duration.
+    /// Phase 1 (`analyze`) host duration (config, `analyzed.toml`, optional batched `existing_images` & RO cache staging).
     pub analyze: Duration,
-    /// Phase 2 (`detect`) container duration.
-    pub detect: Duration,
-    /// Phase 3 (`restore`) host duration.
-    pub restore: Duration,
-    /// Phase 4 (`build`) container duration.
-    pub build: Duration,
+    /// Single-container `creator-lite` duration (`detect` → `restore` → `build`).
+    pub creator_lite: Duration,
     /// Phase 5 (`export`) host (+ optional `podman build`) duration.
     pub export: Duration,
     /// Total end-to-end `daypack build` duration.
@@ -93,22 +95,61 @@ pub struct InspectReport {
     pub buildpacks: Vec<LaunchBuildpackMetadata>,
 }
 
-/// Internal candidate considered during `phase_restore`.
-#[derive(Debug, Clone)]
-struct RestoreCandidate {
+/// Scoped key for the host's in-memory restore allowlist so an opaque ID from one
+/// `(buildpack, layer)` can never be replayed under a different buildpack or layer.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct AllowlistKey {
+    buildpack: String,
+    layer: String,
+    id: String,
+}
+
+type RestoreAllowlist = BTreeMap<AllowlistKey, LayerBacking>;
+
+#[derive(Default)]
+struct AnalyzeState {
+    allowlist: RestoreAllowlist,
+    seen_backings: BTreeMap<(String, String), Vec<LayerBacking>>,
+}
+
+/// Host-side state prepared by Phase 1 (`analyze`) and consumed by `creator-lite` and `export`.
+struct AnalyzeOutput {
+    /// Host-authoritative allowlist mapping `(escaped_bp, layer, opaque_id)` -> `LayerBacking`.
+    allowlist: RestoreAllowlist,
+    /// Normalized local layer image references fetched once in `ShareMode::Image`.
+    existing_images: BTreeSet<String>,
+    /// Optional ephemeral RO `CNB_CACHE_DIR` (`shared-layers.toml` + `sboms/`).
+    cache_dir: Option<TempDirGuard>,
+}
+
+/// Prior-project layer metadata and optional SBOM directory discovered during host `analyze`.
+struct PriorLayerInfo {
     layer_toml: LayerToml,
     backing: LayerBacking,
     sbom_dir: Option<PathBuf>,
+}
+
+/// Bundled mount and runtime inputs for constructing a single-container `creator-lite` spec.
+struct CreatorContainerInputs<'a> {
+    image: &'a str,
+    creator_bin: &'a Path,
+    workspace: &'a Path,
+    layers_dir: &'a Path,
+    platform_dir: &'a Path,
+    cache_dir: Option<&'a Path>,
+    buildpacks: Option<&'a [BuildpackRef]>,
+    stdio: ContainerStdio,
 }
 
 /// Bundled context for exporting layers within a single `daypack build`.
 struct ExportContext<'a> {
     project: &'a ProjectPaths,
     share_mode: ShareMode,
-    restored_candidates: &'a BTreeMap<(String, String), LayerBacking>,
+    restored_layers: &'a BTreeMap<(String, String), LayerBacking>,
+    existing_images: &'a BTreeSet<String>,
 }
 
-/// Top-level `daypack` CNB platform orchestrator (5 build phases + `launch`, `inspect`, and `clean`).
+/// Top-level `daypack` CNB platform orchestrator (`analyze` → `creator-lite` → `export` + `launch`, `inspect`, and `clean`).
 #[derive(Debug, Clone)]
 pub struct Daypack<R: ContainerRuntime> {
     store: Store,
@@ -135,7 +176,8 @@ impl<R: ContainerRuntime> Daypack<R> {
         }
     }
 
-    /// Executes the 5 CNB build phases (`analyze` → `detect` → `restore` → `build` → `export`).
+    /// Executes the 5 CNB build phases (`analyze` on host → `detect`/`restore`/`build` in one
+    /// `creator-lite` container → `export` on host).
     pub fn build(&self, opts: &BuildOptions) -> Result<BuildReport> {
         let total_start = Instant::now();
         let workspace = canonical_workspace(&opts.workspace)?;
@@ -150,6 +192,7 @@ impl<R: ContainerRuntime> Daypack<R> {
             project_desc.as_ref(),
             &self.default_builder,
         )?;
+        let creator_bin = resolve_creator_binary()?;
 
         let phase_stdio = if opts.quiet {
             ContainerStdio::Capture
@@ -159,68 +202,43 @@ impl<R: ContainerRuntime> Daypack<R> {
 
         let mut timings = PhaseTimings::default();
 
-        // Phase 1: analyze (host-side)
+        // Phase 1: analyze (host-side: analyzed.toml + /layers/sbom/launch/ + order.toml +
+        // batched existing_images in Image mode + optional ephemeral RO CNB_CACHE_DIR).
         let t = Instant::now();
-        phase_analyze(&project, &resolved.image)?;
-        timings.analyze = t.elapsed();
-
-        // Prepare ephemeral /platform/env dir for detect & build.
-        let platform_dir = TempPlatformDir::create(&resolved.env)?;
-
-        // Phase 2: detect (write/clear <layers>/order.toml + unmodified /cnb/lifecycle/detector)
-        let t = Instant::now();
-        write_or_clear_order_toml(&project, resolved.buildpacks.as_deref())?;
-        let detect_spec = build_phase_spec(
-            &resolved.image,
-            "/cnb/lifecycle/detector",
-            &workspace,
-            &project.layers_dir,
-            platform_dir.path(),
-            resolved.buildpacks.as_deref(),
-            phase_stdio,
-        );
-        run_lifecycle_phase(&self.runtime, "detector", &detect_spec)?;
-        timings.detect = t.elapsed();
-
-        // Phase 3: restore (host-side)
-        let t = Instant::now();
-        let group: GroupToml = fsutil::read_toml(&project.layers_dir.join("group.toml"))?;
-        let plan_path = project.layers_dir.join("plan.toml");
-        let plan: PlanToml = if plan_path.is_file() {
-            fsutil::read_toml(&plan_path)?
-        } else {
-            PlanToml::default()
-        };
-        let prior_manifest = self.store.load_manifest(&project)?;
-        let restored_candidates = self.phase_restore(
+        let analyze_out = self.phase_analyze(
             &project,
-            &group,
-            &plan,
-            prior_manifest.as_ref(),
+            &resolved.image,
+            resolved.buildpacks.as_deref(),
             opts.share_mode,
         )?;
-        timings.restore = t.elapsed();
+        let platform_dir = create_temp_platform_dir(&resolved.env)?;
+        timings.analyze = t.elapsed();
 
-        // Phase 4: build (unmodified /cnb/lifecycle/builder — zero shared mounts!)
+        // Phases 2–4: single-container `creator-lite` (`detector` -> `restore` -> `builder`).
         let t = Instant::now();
-        let build_spec = build_phase_spec(
-            &resolved.image,
-            "/cnb/lifecycle/builder",
-            &workspace,
-            &project.layers_dir,
-            platform_dir.path(),
-            resolved.buildpacks.as_deref(),
-            phase_stdio,
-        );
-        run_lifecycle_phase(&self.runtime, "builder", &build_spec)?;
-        timings.build = t.elapsed();
+        let creator_spec = build_creator_lite_spec(&CreatorContainerInputs {
+            image: &resolved.image,
+            creator_bin: &creator_bin,
+            workspace: &workspace,
+            layers_dir: &project.layers_dir,
+            platform_dir: platform_dir.path(),
+            cache_dir: analyze_out.cache_dir.as_ref().map(TempDirGuard::path),
+            buildpacks: resolved.buildpacks.as_deref(),
+            stdio: phase_stdio,
+        });
+        run_creator_lite_container(&self.runtime, &creator_spec)?;
+        timings.creator_lite = t.elapsed();
 
-        // Phase 5: export (host-side local/shared export)
+        // Phase 5: export (host-side allowlist resolution + local/shared export).
         let t = Instant::now();
+        let group: GroupToml = fsutil::read_toml(&project.layers_dir.join("group.toml"))?;
+        let restored_layers =
+            resolve_restored_from_analyzed(&project.layers_dir, &analyze_out.allowlist)?;
         let export_ctx = ExportContext {
             project: &project,
             share_mode: opts.share_mode,
-            restored_candidates: &restored_candidates,
+            restored_layers: &restored_layers,
+            existing_images: &analyze_out.existing_images,
         };
         let (manifest, layers) =
             self.phase_export(&export_ctx, &workspace, &resolved.image, &group)?;
@@ -352,7 +370,7 @@ impl<R: ContainerRuntime> Daypack<R> {
             self.store
                 .load_manifest(&project)?
                 .ok_or_else(|| DaypackError::NotBuilt {
-                    workspace: canonical,
+                    workspace: canonical.clone(),
                     manifest: project.manifest_path.clone(),
                 })?;
 
@@ -383,108 +401,273 @@ impl<R: ContainerRuntime> Daypack<R> {
         Ok(project.root)
     }
 
-    fn phase_restore(
+    fn phase_analyze(
         &self,
         project: &ProjectPaths,
-        group: &GroupToml,
-        plan: &PlanToml,
-        prior_manifest: Option<&ProjectManifest>,
+        image: &str,
+        buildpacks: Option<&[BuildpackRef]>,
         share_mode: ShareMode,
-    ) -> Result<BTreeMap<(String, String), LayerBacking>> {
-        // Step 1: Enforce spec/buildpack.md:280 cleanup (including SBOM files) on every buildpack dir.
-        for entry in fsutil::sorted_dir_entries_if_exists(&project.layers_dir)? {
-            let bp_path = entry.path();
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name == "config" || !bp_path.is_dir() {
-                continue;
-            }
-            clean_bp_layers_for_restore(&bp_path)?;
+    ) -> Result<AnalyzeOutput> {
+        // Clear any leftover /layers/sbom/launch staging from an interrupted prior run.
+        let sbom_launch_root = project.layers_dir.join("sbom").join("launch");
+        if sbom_launch_root.exists() {
+            fs::remove_dir_all(&sbom_launch_root).map_err(fsutil::io_err(&sbom_launch_root))?;
         }
 
-        // Step 2: Restore <layer>.toml (minus [types]) and <layer>.sbom.* for eligible
-        // build=false,cache=false,launch=true layers. Prior manifest candidates rank first on ties.
-        let mut restored: BTreeMap<(String, String), LayerBacking> = BTreeMap::new();
+        let prior_manifest = self.store.load_manifest(project)?;
+        let all_shared = if share_mode != ShareMode::Off {
+            self.store.list_all_shared_layers(share_mode)?
+        } else {
+            Vec::new()
+        };
 
-        for elem in &group.group {
-            let escaped_bp = cnb::escape_buildpack_id(&elem.id);
-            let bp_dir = project.layers_dir.join(&escaped_bp);
+        let existing_images =
+            self.probe_existing_images(share_mode, prior_manifest.as_ref(), &all_shared)?;
 
-            let by_layer =
-                self.collect_restore_candidates(project, &escaped_bp, prior_manifest, share_mode)?;
+        let mut state = AnalyzeState::default();
 
-            for (layer_name, candidates) in by_layer {
-                let toml_path = bp_dir.join(format!("{layer_name}.toml"));
-                if toml_path.exists() {
-                    // Already occupied by a restored cache=true layer.
-                    continue;
-                }
-                if let Some(best) = select_best_candidate(&candidates, plan, &elem.id) {
-                    fs::create_dir_all(&bp_dir).map_err(fsutil::io_err(&bp_dir))?;
-                    fsutil::write_toml_atomic(&toml_path, &best.layer_toml.without_types())?;
-                    if let Some(sbom_dir) = &best.sbom_dir {
-                        fsutil::copy_layer_sboms(sbom_dir, &bp_dir, &layer_name)?;
-                    }
-                    restored.insert((escaped_bp.clone(), layer_name), best.backing.clone());
-                }
-            }
-        }
+        let analyzed_metadata = self.seed_prior_layers(
+            project,
+            prior_manifest.as_ref(),
+            share_mode,
+            &existing_images,
+            &sbom_launch_root,
+            &mut state,
+        )?;
 
-        Ok(restored)
+        // Omit `distro` so unmodified `lifecycle` reads `/etc/os-release` from the actual builder image
+        // (`spec/platform.md:1311`, `lifecycle/platform/target_data.go:55-57, 128-130`).
+        let analyzed = AnalyzedToml {
+            run_image: AnalyzedRunImage {
+                image: image.to_string(),
+                target: TargetData {
+                    os: "linux".to_string(),
+                    arch: host_oci_arch().to_string(),
+                    distro: None,
+                },
+            },
+            metadata: analyzed_metadata,
+        };
+        fsutil::write_toml_atomic(&project.layers_dir.join("analyzed.toml"), &analyzed)?;
+        write_or_clear_order_toml(project, buildpacks)?;
+
+        let cache_dir =
+            self.stage_shared_cache(share_mode, all_shared, &existing_images, &mut state)?;
+
+        Ok(AnalyzeOutput {
+            allowlist: state.allowlist,
+            existing_images,
+            cache_dir,
+        })
     }
 
-    fn collect_restore_candidates(
+    fn probe_existing_images(
         &self,
-        project: &ProjectPaths,
-        escaped_bp: &str,
-        prior_manifest: Option<&ProjectManifest>,
         share_mode: ShareMode,
-    ) -> Result<BTreeMap<String, Vec<RestoreCandidate>>> {
-        let mut by_layer: BTreeMap<String, Vec<RestoreCandidate>> = BTreeMap::new();
+        prior_manifest: Option<&ProjectManifest>,
+        all_shared: &[SharedLayer],
+    ) -> Result<BTreeSet<String>> {
+        if share_mode != ShareMode::Image {
+            return Ok(BTreeSet::new());
+        }
 
-        // 1. Prior manifest.toml candidates first (tie-breaker winner for this project).
+        let mut candidate_refs = BTreeSet::new();
         if let Some(manifest) = prior_manifest {
             for mount in &manifest.layers {
-                if mount.buildpack != escaped_bp {
-                    continue;
-                }
-                if let Some(cand) = self.prior_manifest_candidate(project, mount, share_mode)? {
-                    by_layer.entry(mount.layer.clone()).or_default().push(cand);
+                if let LayerBacking::Image { reference, .. } = &mount.backing {
+                    candidate_refs.insert(reference.clone());
                 }
             }
         }
-
-        // 2. Shared store candidates (when sharing is enabled), deduplicating before probing Podman.
-        if share_mode != ShareMode::Off {
-            for cand in self.store.list_shared_candidates(escaped_bp, share_mode)? {
-                let list = by_layer.entry(cand.layer.clone()).or_default();
-                if list.iter().any(|existing| existing.backing == cand.backing) {
-                    continue;
-                }
-                if let LayerBacking::Image { reference, .. } = &cand.backing
-                    && !self.runtime.image_exists(reference)?
-                {
-                    continue;
-                }
-                let sbom_dir = self
-                    .store
-                    .shared_sboms_dir(escaped_bp, &cand.layer, &cand.digest);
-                list.push(RestoreCandidate {
-                    layer_toml: cand.layer_toml,
-                    backing: cand.backing,
-                    sbom_dir: sbom_dir.is_dir().then_some(sbom_dir),
-                });
+        for shared in all_shared {
+            if let LayerBacking::Image { reference, .. } = &shared.backing {
+                candidate_refs.insert(reference.clone());
             }
         }
 
-        Ok(by_layer)
+        if candidate_refs.is_empty() {
+            return Ok(BTreeSet::new());
+        }
+        let refs: Vec<String> = candidate_refs.into_iter().collect();
+        self.runtime.existing_images(&refs)
     }
 
-    fn prior_manifest_candidate(
+    fn seed_prior_layers(
+        &self,
+        project: &ProjectPaths,
+        prior_manifest: Option<&ProjectManifest>,
+        share_mode: ShareMode,
+        existing_images: &BTreeSet<String>,
+        sbom_launch_root: &Path,
+        state: &mut AnalyzeState,
+    ) -> Result<Option<AnalyzedLayersMetadata>> {
+        let Some(manifest) = prior_manifest else {
+            return Ok(None);
+        };
+
+        let prior_bp_info = load_prior_buildpack_identities(&project.layers_dir)?;
+        let mut prior_by_bp: BTreeMap<String, BTreeMap<String, AnalyzedLayerMetadata>> =
+            BTreeMap::new();
+        let mut prior_seq = 0usize;
+
+        for mount in &manifest.layers {
+            let Some(info) =
+                self.prior_manifest_layer(project, mount, share_mode, existing_images)?
+            else {
+                continue;
+            };
+            let id = format!("p{prior_seq}");
+            prior_seq += 1;
+
+            if let Some(sbom_dir) = &info.sbom_dir {
+                fsutil::stage_layer_sboms_to_launch(
+                    sbom_dir,
+                    sbom_launch_root,
+                    &mount.buildpack,
+                    &mount.layer,
+                )?;
+            }
+
+            state.allowlist.insert(
+                AllowlistKey {
+                    buildpack: mount.buildpack.clone(),
+                    layer: mount.layer.clone(),
+                    id: id.clone(),
+                },
+                info.backing.clone(),
+            );
+            state
+                .seen_backings
+                .entry((mount.buildpack.clone(), mount.layer.clone()))
+                .or_default()
+                .push(info.backing);
+
+            prior_by_bp
+                .entry(mount.buildpack.clone())
+                .or_default()
+                .insert(
+                    mount.layer.clone(),
+                    AnalyzedLayerMetadata {
+                        sha: id,
+                        metadata: info.layer_toml.metadata,
+                        build: false,
+                        launch: true,
+                        cache: false,
+                    },
+                );
+        }
+
+        if prior_by_bp.is_empty() {
+            return Ok(None);
+        }
+
+        let buildpacks = prior_by_bp
+            .into_iter()
+            .map(|(escaped_bp, layers)| {
+                let (key, version) = prior_bp_info
+                    .get(&escaped_bp)
+                    .cloned()
+                    .unwrap_or_else(|| (escaped_bp, String::new()));
+                AnalyzedBuildpackMetadata {
+                    key,
+                    version,
+                    layers,
+                }
+            })
+            .collect();
+        Ok(Some(AnalyzedLayersMetadata { buildpacks }))
+    }
+
+    fn stage_shared_cache(
+        &self,
+        share_mode: ShareMode,
+        all_shared: Vec<SharedLayer>,
+        existing_images: &BTreeSet<String>,
+        state: &mut AnalyzeState,
+    ) -> Result<Option<TempDirGuard>> {
+        if share_mode == ShareMode::Off {
+            return Ok(None);
+        }
+
+        let mut shared_entries: Vec<(SharedLayerEntry, Option<PathBuf>)> = Vec::new();
+        let mut shared_seq = 0usize;
+
+        for shared in all_shared {
+            let key = (shared.buildpack.clone(), shared.layer.clone());
+            if state
+                .seen_backings
+                .get(&key)
+                .is_some_and(|list| list.iter().any(|b| b == &shared.backing))
+            {
+                continue;
+            }
+            if let LayerBacking::Image { reference, .. } = &shared.backing
+                && !existing_images.contains(runtime::normalize_image_ref(reference))
+            {
+                continue;
+            }
+
+            let id = format!("s{shared_seq}");
+            shared_seq += 1;
+
+            state.allowlist.insert(
+                AllowlistKey {
+                    buildpack: shared.buildpack.clone(),
+                    layer: shared.layer.clone(),
+                    id: id.clone(),
+                },
+                shared.backing.clone(),
+            );
+            state
+                .seen_backings
+                .entry(key)
+                .or_default()
+                .push(shared.backing);
+
+            let sbom_src =
+                self.store
+                    .shared_sboms_dir(&shared.buildpack, &shared.layer, &shared.digest);
+            let has_sboms = fsutil::has_layer_sboms(&sbom_src, &shared.layer)?;
+            let sbom_rel = has_sboms.then(|| format!("sboms/{id}"));
+
+            shared_entries.push((
+                SharedLayerEntry {
+                    id,
+                    buildpack: shared.buildpack,
+                    name: shared.layer,
+                    sbom_dir: sbom_rel,
+                    metadata: shared.layer_toml.metadata,
+                },
+                has_sboms.then_some(sbom_src),
+            ));
+        }
+
+        if shared_entries.is_empty() {
+            return Ok(None);
+        }
+
+        let guard = TempDirGuard::create("daypack-cache")?;
+        let mut entries = Vec::with_capacity(shared_entries.len());
+        for (entry, sbom_src) in shared_entries {
+            if let (Some(src), Some(rel)) = (sbom_src, &entry.sbom_dir) {
+                let dst = guard.path().join(rel);
+                fs::create_dir_all(&dst).map_err(fsutil::io_err(&dst))?;
+                fsutil::copy_layer_sboms(&src, &dst, &entry.name)?;
+            }
+            entries.push(entry);
+        }
+        let manifest = SharedLayersToml { layers: entries };
+        fsutil::write_toml_atomic(&guard.path().join(SHARED_LAYERS_FILENAME), &manifest)?;
+        Ok(Some(guard))
+    }
+
+    fn prior_manifest_layer(
         &self,
         project: &ProjectPaths,
         mount: &LaunchLayerMount,
         share_mode: ShareMode,
-    ) -> Result<Option<RestoreCandidate>> {
+        existing_images: &BTreeSet<String>,
+    ) -> Result<Option<PriorLayerInfo>> {
         let project_toml = project.exported_layer_toml_path(&mount.buildpack, &mount.layer);
         let project_sbom_dir = project.exported_bp_dir(&mount.buildpack);
 
@@ -502,7 +685,7 @@ impl<R: ContainerRuntime> Daypack<R> {
                 if share_mode != ShareMode::Off && saved.is_daypack_shareable() {
                     return Ok(None);
                 }
-                Ok(Some(RestoreCandidate {
+                Ok(Some(PriorLayerInfo {
                     layer_toml: saved,
                     backing: mount.backing.clone(),
                     sbom_dir: project_sbom_dir.is_dir().then_some(project_sbom_dir),
@@ -525,21 +708,23 @@ impl<R: ContainerRuntime> Daypack<R> {
                 let shared_sboms =
                     self.store
                         .shared_sboms_dir(&mount.buildpack, &mount.layer, digest);
-                let sbom_dir = if project_sbom_dir.is_dir() {
+                let sbom_dir = if fsutil::has_layer_sboms(&project_sbom_dir, &mount.layer)? {
                     Some(project_sbom_dir)
-                } else if shared_sboms.is_dir() {
+                } else if fsutil::has_layer_sboms(&shared_sboms, &mount.layer)? {
                     Some(shared_sboms)
                 } else {
                     None
                 };
-                Ok(Some(RestoreCandidate {
+                Ok(Some(PriorLayerInfo {
                     layer_toml: fsutil::read_toml(&toml_path)?,
                     backing: mount.backing.clone(),
                     sbom_dir,
                 }))
             }
             LayerBacking::Image { digest, reference } => {
-                if share_mode != ShareMode::Image || !self.runtime.image_exists(reference)? {
+                if share_mode != ShareMode::Image
+                    || !existing_images.contains(runtime::normalize_image_ref(reference))
+                {
                     return Ok(None);
                 }
                 let shared_toml =
@@ -555,14 +740,14 @@ impl<R: ContainerRuntime> Daypack<R> {
                 let shared_sboms =
                     self.store
                         .shared_sboms_dir(&mount.buildpack, &mount.layer, digest);
-                let sbom_dir = if project_sbom_dir.is_dir() {
+                let sbom_dir = if fsutil::has_layer_sboms(&project_sbom_dir, &mount.layer)? {
                     Some(project_sbom_dir)
-                } else if shared_sboms.is_dir() {
+                } else if fsutil::has_layer_sboms(&shared_sboms, &mount.layer)? {
                     Some(shared_sboms)
                 } else {
                     None
                 };
-                Ok(Some(RestoreCandidate {
+                Ok(Some(PriorLayerInfo {
                     layer_toml: fsutil::read_toml(&toml_path)?,
                     backing: mount.backing.clone(),
                     sbom_dir,
@@ -590,7 +775,7 @@ impl<R: ContainerRuntime> Daypack<R> {
                     continue;
                 }
                 let name = entry.file_name().to_string_lossy().to_string();
-                let Some(layer_name) = layer_name_from_toml(&name) else {
+                let Some(layer_name) = fsutil::layer_name_from_toml(&name) else {
                     continue;
                 };
                 if let Some((mount, report)) =
@@ -631,9 +816,9 @@ impl<R: ContainerRuntime> Daypack<R> {
         let is_reusable_launch = !types.build && !types.cache;
 
         let (outcome, backing) = if !layer_dir.exists() {
-            let Some(existing) = ctx.restored_candidates.get(&key) else {
+            let Some(existing) = ctx.restored_layers.get(&key) else {
                 eprintln!(
-                    "daypack warning: layer {escaped_bp}/{layer_name} declared launch=true without a directory or restored candidate; skipping"
+                    "daypack warning: layer {escaped_bp}/{layer_name} declared launch=true without a directory or allowlisted restored layer; skipping"
                 );
                 return Ok(None);
             };
@@ -653,12 +838,12 @@ impl<R: ContainerRuntime> Daypack<R> {
             && ctx.share_mode != ShareMode::Off
         {
             let backing = self.export_shared_layer(
+                ctx,
                 &bp_dir,
                 escaped_bp,
                 layer_name,
                 &layer_dir,
                 &layer_toml,
-                ctx.share_mode,
             )?;
             persist_project_layer_metadata(
                 ctx.project,
@@ -701,22 +886,25 @@ impl<R: ContainerRuntime> Daypack<R> {
 
     fn export_shared_layer(
         &self,
+        ctx: &ExportContext<'_>,
         bp_dir: &Path,
         escaped_bp: &str,
         layer_name: &str,
         layer_dir: &Path,
         layer_toml: &LayerToml,
-        share_mode: ShareMode,
     ) -> Result<LayerBacking> {
         let digest = Store::hash_layer(layer_dir, layer_toml)?;
-        let backing = match share_mode {
+        let backing = match ctx.share_mode {
             ShareMode::Off => unreachable!(),
             ShareMode::Bind => self
                 .store
                 .store_shared_bind(escaped_bp, layer_name, &digest, layer_dir, layer_toml)?,
             ShareMode::Image => {
                 let image_ref = format!("localhost/cnb-layer/{digest}");
-                if !self.runtime.image_exists(&image_ref)? {
+                if !ctx
+                    .existing_images
+                    .contains(runtime::normalize_image_ref(&image_ref))
+                {
                     self.runtime.build_layer_image(layer_dir, &image_ref)?;
                 }
                 let backing = self
@@ -735,6 +923,79 @@ impl<R: ContainerRuntime> Daypack<R> {
 
         Ok(backing)
     }
+}
+
+fn load_prior_buildpack_identities(
+    layers_dir: &Path,
+) -> Result<BTreeMap<String, (String, String)>> {
+    let meta_path = layers_dir.join("config/metadata.toml");
+    let mut map = BTreeMap::new();
+    if meta_path.is_file() {
+        let meta: LaunchMetadataToml = fsutil::read_toml(&meta_path)?;
+        for bp in meta.buildpacks {
+            map.insert(cnb::escape_buildpack_id(&bp.id), (bp.id, bp.version));
+        }
+    }
+    Ok(map)
+}
+
+fn resolve_restored_from_analyzed(
+    layers_dir: &Path,
+    allowlist: &RestoreAllowlist,
+) -> Result<BTreeMap<(String, String), LayerBacking>> {
+    let analyzed_path = layers_dir.join("analyzed.toml");
+    let analyzed: AnalyzedToml = fsutil::read_toml(&analyzed_path)?;
+    let mut restored = BTreeMap::new();
+
+    if let Some(meta) = analyzed.metadata {
+        for bp in meta.buildpacks {
+            let escaped_bp = cnb::escape_buildpack_id(&bp.key);
+            for (layer_name, layer) in bp.layers {
+                if layer.sha.is_empty() {
+                    continue;
+                }
+                let allow_key = AllowlistKey {
+                    buildpack: escaped_bp.clone(),
+                    layer: layer_name.clone(),
+                    id: layer.sha,
+                };
+                if let Some(backing) = allowlist.get(&allow_key) {
+                    restored.insert((escaped_bp.clone(), layer_name), backing.clone());
+                }
+            }
+        }
+    }
+
+    Ok(restored)
+}
+
+fn resolve_creator_binary() -> Result<PathBuf> {
+    let env_val = std::env::var_os("DAYPACK_CREATOR_BIN");
+    resolve_creator_binary_from(env_val.as_deref())
+}
+
+fn resolve_creator_binary_from(override_val: Option<&OsStr>) -> Result<PathBuf> {
+    if let Some(raw) = override_val
+        && !raw.is_empty()
+    {
+        let path = PathBuf::from(raw);
+        let canonical = fs::canonicalize(&path).map_err(|_| {
+            DaypackError::InvalidConfig(format!(
+                "DAYPACK_CREATOR_BIN `{}` does not exist",
+                path.display()
+            ))
+        })?;
+        if !canonical.is_file() {
+            return Err(DaypackError::InvalidConfig(format!(
+                "DAYPACK_CREATOR_BIN `{}` is not a file",
+                canonical.display()
+            )));
+        }
+        return Ok(canonical);
+    }
+
+    let current = std::env::current_exe().map_err(fsutil::io_err("current_exe"))?;
+    fs::canonicalize(&current).map_err(fsutil::io_err(&current))
 }
 
 fn persist_project_layer_metadata(
@@ -763,22 +1024,6 @@ fn canonical_workspace(workspace: &Path) -> Result<PathBuf> {
     Ok(canonical)
 }
 
-fn phase_analyze(project: &ProjectPaths, image: &str) -> Result<()> {
-    // Omit `distro` so unmodified `lifecycle` reads `/etc/os-release` from the actual builder image
-    // (`spec/platform.md:1311`, `lifecycle/platform/target_data.go:55-57, 128-130`).
-    let analyzed = AnalyzedToml {
-        run_image: AnalyzedRunImage {
-            image: image.to_string(),
-            target: TargetData {
-                os: "linux".to_string(),
-                arch: host_oci_arch().to_string(),
-                distro: None,
-            },
-        },
-    };
-    fsutil::write_toml_atomic(&project.layers_dir.join("analyzed.toml"), &analyzed)
-}
-
 fn write_or_clear_order_toml(
     project: &ProjectPaths,
     buildpacks: Option<&[BuildpackRef]>,
@@ -793,15 +1038,7 @@ fn write_or_clear_order_toml(
     Ok(())
 }
 
-fn build_phase_spec(
-    image: &str,
-    entrypoint: &str,
-    workspace: &Path,
-    layers_dir: &Path,
-    platform_dir: &Path,
-    buildpacks: Option<&[BuildpackRef]>,
-    stdio: ContainerStdio,
-) -> ContainerSpec {
+fn build_creator_lite_spec(inputs: &CreatorContainerInputs<'_>) -> ContainerSpec {
     let mut env = BTreeMap::new();
     env.insert(
         "CNB_PLATFORM_API".to_string(),
@@ -815,28 +1052,46 @@ fn build_phase_spec(
     let mut mounts = vec![
         MountSpec {
             kind: MountKind::Bind {
-                source: workspace.to_path_buf(),
+                source: inputs.workspace.to_path_buf(),
             },
             destination: PathBuf::from("/workspace"),
             read_only: false,
         },
         MountSpec {
             kind: MountKind::Bind {
-                source: layers_dir.to_path_buf(),
+                source: inputs.layers_dir.to_path_buf(),
             },
             destination: PathBuf::from("/layers"),
             read_only: false,
         },
         MountSpec {
             kind: MountKind::Bind {
-                source: platform_dir.to_path_buf(),
+                source: inputs.platform_dir.to_path_buf(),
             },
             destination: PathBuf::from("/platform"),
             read_only: true,
         },
+        MountSpec {
+            kind: MountKind::Bind {
+                source: inputs.creator_bin.to_path_buf(),
+            },
+            destination: PathBuf::from(CONTAINER_DAYPACK_PATH),
+            read_only: true,
+        },
     ];
 
-    if let Some(bps) = buildpacks {
+    if let Some(cache_src) = inputs.cache_dir {
+        env.insert("CNB_CACHE_DIR".to_string(), CONTAINER_CACHE_DIR.to_string());
+        mounts.push(MountSpec {
+            kind: MountKind::Bind {
+                source: cache_src.to_path_buf(),
+            },
+            destination: PathBuf::from(CONTAINER_CACHE_DIR),
+            read_only: true,
+        });
+    }
+
+    if let Some(bps) = inputs.buildpacks {
         for bp in bps {
             if let BuildpackRef::LocalDir {
                 path, id, version, ..
@@ -857,19 +1112,18 @@ fn build_phase_spec(
     }
 
     ContainerSpec {
-        image: image.to_string(),
-        entrypoint: Some(entrypoint.to_string()),
-        args: Vec::new(),
+        image: inputs.image.to_string(),
+        entrypoint: Some(CONTAINER_DAYPACK_PATH.to_string()),
+        args: vec!["creator-lite".to_string()],
         env,
         workdir: Some(PathBuf::from("/workspace")),
         mounts,
-        stdio,
+        stdio: inputs.stdio,
     }
 }
 
-fn run_lifecycle_phase<R: ContainerRuntime>(
+fn run_creator_lite_container<R: ContainerRuntime>(
     runtime: &R,
-    name: &str,
     spec: &ContainerSpec,
 ) -> Result<()> {
     let out = runtime.run(spec)?;
@@ -878,113 +1132,19 @@ fn run_lifecycle_phase<R: ContainerRuntime>(
         if combined.trim().is_empty() && !out.stdout.trim().is_empty() {
             combined = out.stdout;
         }
+        if combined.contains("GLIBC_") || combined.contains("ld-linux") {
+            let musl_target = format!("{}-unknown-linux-musl", std::env::consts::ARCH);
+            combined.push_str(&format!(
+                "\nhint: the host `daypack` binary appears dynamically linked against a newer glibc than the builder image; build a static musl binary (`cargo build --release --target {musl_target}`) or set DAYPACK_CREATOR_BIN"
+            ));
+        }
         return Err(DaypackError::ContainerFailed {
-            command: name.to_string(),
+            command: "creator-lite".to_string(),
             exit_code: Some(out.exit_code),
             stderr: combined,
         });
     }
     Ok(())
-}
-
-fn clean_bp_layers_for_restore(bp_dir: &Path) -> Result<()> {
-    let mut keep_cache_layers = BTreeSet::new();
-
-    for entry in fsutil::sorted_dir_entries_if_exists(bp_dir)? {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
-
-        if path.is_dir() && name.ends_with(".ignore") {
-            fs::remove_dir_all(&path).map_err(fsutil::io_err(&path))?;
-            continue;
-        }
-
-        if path.is_file()
-            && let Some(layer_name) = layer_name_from_toml(&name)
-        {
-            let layer_toml: LayerToml = fsutil::read_toml(&path)?;
-            if layer_toml.flags().cache {
-                // Keep directory and SBOMs in place, stripping [types] per spec/buildpack.md:314.
-                fsutil::write_toml_atomic(&path, &layer_toml.without_types())?;
-                keep_cache_layers.insert(layer_name.to_string());
-            } else {
-                fs::remove_file(&path).map_err(fsutil::io_err(&path))?;
-                fsutil::remove_layer_sboms(bp_dir, layer_name)?;
-                let layer_dir = bp_dir.join(layer_name);
-                if layer_dir.exists() {
-                    fs::remove_dir_all(&layer_dir).map_err(fsutil::io_err(&layer_dir))?;
-                }
-            }
-        }
-    }
-
-    // Remove leftover layer subdirectories and non-cached `<layer>.sbom.*` files.
-    for entry in fsutil::sorted_dir_entries_if_exists(bp_dir)? {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
-        if path.is_dir() {
-            if !keep_cache_layers.contains(&name) {
-                fs::remove_dir_all(&path).map_err(fsutil::io_err(&path))?;
-            }
-        } else if path.is_file()
-            && let Some((layer_name, _)) = name.split_once(".sbom.")
-            && !keep_cache_layers.contains(layer_name)
-        {
-            fs::remove_file(&path).map_err(fsutil::io_err(&path))?;
-        }
-    }
-
-    Ok(())
-}
-
-fn select_best_candidate<'a>(
-    candidates: &'a [RestoreCandidate],
-    plan: &PlanToml,
-    bp_id: &str,
-) -> Option<&'a RestoreCandidate> {
-    if candidates.is_empty() {
-        return None;
-    }
-
-    // Score each candidate by matching key/value pairs in plan.toml entries scoped to `bp_id`
-    // (when `providers` is populated per Platform API; flat entries with empty `providers` match all).
-    // Strict `>` preserves ordering on ties (prior manifest first, then newest shared/).
-    let mut best_idx = 0usize;
-    let mut best_score = 0usize;
-    for (idx, cand) in candidates.iter().enumerate() {
-        let mut score = 0usize;
-        for entry in &plan.entries {
-            if !entry.providers.is_empty() && !entry.providers.iter().any(|p| p.id == bp_id) {
-                continue;
-            }
-            for (k, v) in &entry.metadata {
-                if cand.layer_toml.metadata.get(k) == Some(v) {
-                    score += 1;
-                }
-            }
-            for req in &entry.requires {
-                for (k, v) in &req.metadata {
-                    if cand.layer_toml.metadata.get(k) == Some(v) {
-                        score += 1;
-                    }
-                }
-            }
-        }
-        if score > best_score {
-            best_score = score;
-            best_idx = idx;
-        }
-    }
-
-    candidates.get(best_idx)
-}
-
-fn layer_name_from_toml(file_name: &str) -> Option<&str> {
-    let stem = file_name.strip_suffix(".toml")?;
-    if matches!(stem, "store" | "launch" | "build") {
-        return None;
-    }
-    Some(stem)
 }
 
 fn host_oci_arch() -> &'static str {
@@ -995,22 +1155,27 @@ fn host_oci_arch() -> &'static str {
     }
 }
 
-struct TempPlatformDir {
+fn create_temp_platform_dir(env: &BTreeMap<String, String>) -> Result<TempDirGuard> {
+    let guard = TempDirGuard::create("daypack-platform")?;
+    let env_dir = guard.path().join("env");
+    fs::create_dir_all(&env_dir).map_err(fsutil::io_err(&env_dir))?;
+    for (k, v) in env {
+        cnb::validate_env_name(k)?;
+        let file_path = env_dir.join(k);
+        fs::write(&file_path, v).map_err(fsutil::io_err(&file_path))?;
+    }
+    Ok(guard)
+}
+
+struct TempDirGuard {
     path: PathBuf,
 }
 
-impl TempPlatformDir {
-    fn create(env: &BTreeMap<String, String>) -> Result<Self> {
-        let seq = PLATFORM_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("daypack-platform-{}-{seq}", std::process::id()));
-        let env_dir = path.join("env");
-        fs::create_dir_all(&env_dir).map_err(fsutil::io_err(&env_dir))?;
-        for (k, v) in env {
-            cnb::validate_env_name(k)?;
-            let file_path = env_dir.join(k);
-            fs::write(&file_path, v).map_err(fsutil::io_err(&file_path))?;
-        }
+impl TempDirGuard {
+    fn create(prefix: &str) -> Result<Self> {
+        let seq = TEMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("{prefix}-{}-{seq}", std::process::id()));
+        fs::create_dir_all(&path).map_err(fsutil::io_err(&path))?;
         Ok(Self { path })
     }
 
@@ -1019,7 +1184,7 @@ impl TempPlatformDir {
     }
 }
 
-impl Drop for TempPlatformDir {
+impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
@@ -1028,7 +1193,7 @@ impl Drop for TempPlatformDir {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cnb::{LayerTypes, PlanEntry, PlanProvider, PlanRequire};
+    use crate::cnb::LayerTypes;
 
     static LIFECYCLE_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1064,8 +1229,8 @@ mod tests {
         fn build_layer_image(&self, _layer_dir: &Path, _image_ref: &str) -> Result<()> {
             unreachable!()
         }
-        fn image_exists(&self, _image_ref: &str) -> Result<bool> {
-            Ok(true)
+        fn existing_images(&self, _image_refs: &[String]) -> Result<BTreeSet<String>> {
+            Ok(BTreeSet::new())
         }
     }
 
@@ -1084,107 +1249,6 @@ mod tests {
             }),
             metadata,
         }
-    }
-
-    #[test]
-    fn empty_plan_prefers_prior_manifest_over_newer_shared_candidate() {
-        let root = TestTempDir::new("empty-plan");
-        let data = root.path().join("data");
-        let ws = root.path().join("ws");
-        let src_v1 = root.path().join("src-v1");
-        let src_v2 = root.path().join("src-v2");
-        fs::create_dir_all(&ws).unwrap();
-        fs::create_dir_all(&src_v1).unwrap();
-        fs::create_dir_all(&src_v2).unwrap();
-        fs::write(src_v1.join("jq"), "1.7").unwrap();
-        fs::write(src_v2.join("jq"), "1.7.1").unwrap();
-
-        let store = Store::new(&data);
-        let project = store.project_paths(&ws).unwrap();
-        store.ensure_project_dirs(&project).unwrap();
-
-        let b1 = store
-            .store_shared_bind(
-                "hone_toy-jq",
-                "jq",
-                "digest-v1",
-                &src_v1,
-                &make_layer_toml("1.7", None),
-            )
-            .unwrap();
-        let _b2 = store
-            .store_shared_bind(
-                "hone_toy-jq",
-                "jq",
-                "digest-v2",
-                &src_v2,
-                &make_layer_toml("1.7.1", None),
-            )
-            .unwrap();
-
-        let prior = ProjectManifest {
-            image: cnb::DEFAULT_BASE_IMAGE.to_string(),
-            share_mode: ShareMode::Bind,
-            workspace: ws.clone(),
-            layers: vec![LaunchLayerMount {
-                buildpack: "hone_toy-jq".to_string(),
-                layer: "jq".to_string(),
-                backing: b1.clone(),
-            }],
-        };
-
-        let dp = Daypack::new(store, DummyRuntime);
-        let by_layer = dp
-            .collect_restore_candidates(&project, "hone_toy-jq", Some(&prior), ShareMode::Bind)
-            .unwrap();
-        let selected =
-            select_best_candidate(&by_layer["jq"], &PlanToml::default(), "hone/toy-jq").unwrap();
-        assert_eq!(
-            selected.backing, b1,
-            "with empty plan.toml, project's own prior manifest version must win"
-        );
-    }
-
-    #[test]
-    fn select_best_candidate_ignores_other_buildpacks_plan_entries() {
-        let c1 = RestoreCandidate {
-            layer_toml: make_layer_toml("1.7", None),
-            backing: LayerBacking::Local {
-                path: PathBuf::from("/v1"),
-            },
-            sbom_dir: None,
-        };
-        let c2 = RestoreCandidate {
-            layer_toml: make_layer_toml("1.7.1", None),
-            backing: LayerBacking::Local {
-                path: PathBuf::from("/v2"),
-            },
-            sbom_dir: None,
-        };
-
-        let mut other_meta = toml::Table::new();
-        other_meta.insert("version".into(), toml::Value::String("1.7.1".into()));
-        let plan = PlanToml {
-            entries: vec![PlanEntry {
-                providers: vec![PlanProvider {
-                    id: "other/buildpack".to_string(),
-                    version: "1.0.0".to_string(),
-                    extension: false,
-                }],
-                requires: vec![PlanRequire {
-                    name: "other-tool".to_string(),
-                    metadata: other_meta,
-                }],
-                ..Default::default()
-            }],
-        };
-
-        let candidates = [c1.clone(), c2];
-        let selected = select_best_candidate(&candidates, &plan, "hone/toy-jq").unwrap();
-        assert_eq!(
-            selected.backing, c1.backing,
-            "unrelated buildpack plan metadata must not override candidate order"
-        );
     }
 
     #[test]
@@ -1232,27 +1296,30 @@ mod tests {
                 api: Some("0.12".to_string()),
             }],
         };
+        fsutil::write_toml_atomic(&project.layers_dir.join("group.toml"), &group).unwrap();
 
         // Export 1: builds shared Bind layer + saves SBOM & project metadata.
         let ctx1 = ExportContext {
             project: &project,
             share_mode: ShareMode::Bind,
-            restored_candidates: &BTreeMap::new(),
+            restored_layers: &BTreeMap::new(),
+            existing_images: &BTreeSet::new(),
         };
-        let (m1, _) = dp
+        let (_m1, _) = dp
             .phase_export(&ctx1, &ws, cnb::DEFAULT_BASE_IMAGE, &group)
             .unwrap();
 
-        // Restore before Build 2: scratch + scratch.sbom removed; jq.toml + jq.sbom restored.
-        let restored = dp
-            .phase_restore(
-                &project,
-                &group,
-                &PlanToml::default(),
-                Some(&m1),
-                ShareMode::Bind,
-            )
+        // Analyze + Restore before Build 2: scratch + scratch.sbom removed; jq.toml + jq.sbom restored.
+        let a2 = dp
+            .phase_analyze(&project, cnb::DEFAULT_BASE_IMAGE, None, ShareMode::Bind)
             .unwrap();
+        crate::creator::restore_layers(
+            &project.layers_dir,
+            a2.cache_dir.as_ref().map(TempDirGuard::path),
+        )
+        .unwrap();
+        let restored = resolve_restored_from_analyzed(&project.layers_dir, &a2.allowlist).unwrap();
+
         assert!(!bp_dir.join("scratch.sbom.cdx.json").exists());
         assert!(bp_dir.join("jq.sbom.cdx.json").is_file());
 
@@ -1267,23 +1334,24 @@ mod tests {
         let ctx2 = ExportContext {
             project: &project,
             share_mode: ShareMode::Bind,
-            restored_candidates: &restored,
+            restored_layers: &restored,
+            existing_images: &BTreeSet::new(),
         };
-        let (m2, reports2) = dp
+        let (_m2, reports2) = dp
             .phase_export(&ctx2, &ws, cnb::DEFAULT_BASE_IMAGE, &group)
             .unwrap();
         assert_eq!(reports2[0].outcome, LayerOutcome::Reused);
 
-        // Restore before Build 3: must surface updated note="v2" and SBOM "v2"!
-        let _ = dp
-            .phase_restore(
-                &project,
-                &group,
-                &PlanToml::default(),
-                Some(&m2),
-                ShareMode::Bind,
-            )
+        // Analyze + Restore before Build 3: must surface updated note="v2" and SBOM "v2"!
+        let a3 = dp
+            .phase_analyze(&project, cnb::DEFAULT_BASE_IMAGE, None, ShareMode::Bind)
             .unwrap();
+        crate::creator::restore_layers(
+            &project.layers_dir,
+            a3.cache_dir.as_ref().map(TempDirGuard::path),
+        )
+        .unwrap();
+
         let restored_toml: LayerToml = fsutil::read_toml(&bp_dir.join("jq.toml")).unwrap();
         assert_eq!(
             restored_toml
@@ -1296,5 +1364,114 @@ mod tests {
             fs::read_to_string(bp_dir.join("jq.sbom.cdx.json")).unwrap(),
             r#"{"bom":"v2"}"#
         );
+    }
+
+    #[test]
+    fn resolve_restored_from_analyzed_rejects_unallowlisted_and_cross_scoped_ids() {
+        let root = TestTempDir::new("allowlist-unit");
+        let layers = root.path();
+
+        let mut allowlist = RestoreAllowlist::new();
+        allowlist.insert(
+            AllowlistKey {
+                buildpack: "hone_toy-jq".to_string(),
+                layer: "jq".to_string(),
+                id: "p0".to_string(),
+            },
+            LayerBacking::Local {
+                path: PathBuf::from("/legit"),
+            },
+        );
+
+        let mut wrong_layer = BTreeMap::new();
+        wrong_layer.insert(
+            "other-layer".to_string(),
+            AnalyzedLayerMetadata {
+                sha: "p0".to_string(),
+                metadata: toml::Table::new(),
+                build: false,
+                launch: true,
+                cache: false,
+            },
+        );
+        let mut wrong_bp_layers = BTreeMap::new();
+        wrong_bp_layers.insert(
+            "jq".to_string(),
+            AnalyzedLayerMetadata {
+                sha: "p0".to_string(),
+                metadata: toml::Table::new(),
+                build: false,
+                launch: true,
+                cache: false,
+            },
+        );
+        let mut forged_layers = BTreeMap::new();
+        forged_layers.insert(
+            "jq".to_string(),
+            AnalyzedLayerMetadata {
+                sha: "forged-id".to_string(),
+                metadata: toml::Table::new(),
+                build: false,
+                launch: true,
+                cache: false,
+            },
+        );
+
+        let analyzed = AnalyzedToml {
+            run_image: AnalyzedRunImage {
+                image: cnb::DEFAULT_BASE_IMAGE.to_string(),
+                target: TargetData {
+                    os: "linux".to_string(),
+                    arch: "amd64".to_string(),
+                    distro: None,
+                },
+            },
+            metadata: Some(AnalyzedLayersMetadata {
+                buildpacks: vec![
+                    // Valid ID replayed under wrong layer name
+                    AnalyzedBuildpackMetadata {
+                        key: "hone/toy-jq".to_string(),
+                        version: "0.1.0".to_string(),
+                        layers: wrong_layer,
+                    },
+                    // Valid ID replayed under wrong buildpack
+                    AnalyzedBuildpackMetadata {
+                        key: "hone/other-bp".to_string(),
+                        version: "0.1.0".to_string(),
+                        layers: wrong_bp_layers,
+                    },
+                    // Unknown/forged ID under right buildpack & layer
+                    AnalyzedBuildpackMetadata {
+                        key: "hone/toy-jq".to_string(),
+                        version: "0.1.0".to_string(),
+                        layers: forged_layers,
+                    },
+                ],
+            }),
+        };
+        fsutil::write_toml_atomic(&layers.join("analyzed.toml"), &analyzed).unwrap();
+
+        let resolved = resolve_restored_from_analyzed(layers, &allowlist).unwrap();
+        assert!(
+            resolved.is_empty(),
+            "allowlist must reject unknown IDs and valid IDs replayed under another buildpack or layer"
+        );
+    }
+
+    #[test]
+    fn resolve_creator_binary_rejects_missing_and_directory_overrides() {
+        let dir = TestTempDir::new("creator-bin-override");
+
+        let missing = dir.path().join("does-not-exist");
+        let err = resolve_creator_binary_from(Some(missing.as_os_str())).unwrap_err();
+        assert!(matches!(err, DaypackError::InvalidConfig(_)));
+
+        let err_dir = resolve_creator_binary_from(Some(dir.path().as_os_str())).unwrap_err();
+        assert!(matches!(err_dir, DaypackError::InvalidConfig(_)));
+
+        let fake_bin = dir.path().join("daypack");
+        fs::write(&fake_bin, b"elf").unwrap();
+        let resolved = resolve_creator_binary_from(Some(fake_bin.as_os_str())).unwrap();
+        assert_eq!(resolved, fs::canonicalize(&fake_bin).unwrap());
     }
 }

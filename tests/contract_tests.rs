@@ -5,13 +5,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use daypack::cnb::{
-    self, AnalyzedToml, BuildpackRef, CliBuildOverrides, GroupToml, LayerToml, OrderToml, PlanToml,
-    ProjectDescriptor, ResolvedBuildConfig,
+    self, AnalyzedLayersMetadata, AnalyzedToml, BuildpackRef, CliBuildOverrides, GroupToml,
+    LayerToml, OrderToml, PlanToml, ProjectDescriptor, ResolvedBuildConfig,
+};
+use daypack::creator::{
+    self, CONTAINER_CACHE_DIR, CONTAINER_DAYPACK_PATH, SHARED_LAYERS_FILENAME, SharedLayersToml,
 };
 use daypack::{
     BuildOptions, BuildReport, ContainerOutput, ContainerRuntime, ContainerSpec, ContainerStdio,
-    Daypack, DaypackError, InspectReport, LayerBacking, LayerOutcome, LayerReport, MountKind,
-    PhaseTimings, PodmanRuntime, ProjectManifest, ShareMode, Store,
+    CreatorLiteOptions, Daypack, DaypackError, InspectReport, LayerBacking, LayerOutcome,
+    LayerReport, MountKind, PhaseTimings, PodmanRuntime, ProjectManifest, ShareMode, SharedLayer,
+    Store, normalize_image_ref,
 };
 
 // ---------------------------------------------------------------------------
@@ -56,6 +60,8 @@ fn write_fixture_buildpack(dir: &Path, id: &str, version: &str) {
 struct BuilderEntrySnapshot {
     entries: BTreeSet<String>,
     layer_tomls: BTreeMap<String, LayerToml>,
+    sbom_contents: BTreeMap<String, String>,
+    sbom_launch_exists: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,9 +75,12 @@ struct FakeState {
     run_specs: Vec<ContainerSpec>,
     built_images: Vec<(PathBuf, String)>,
     existing_images: BTreeSet<String>,
+    existing_images_calls: Vec<Vec<String>>,
     detect_saw_order_toml: Vec<bool>,
     detect_saw_analyzed_toml: Vec<Option<AnalyzedToml>>,
+    cache_shared_layers_raw: Vec<Option<String>>,
     builder_snapshots: Vec<BuilderEntrySnapshot>,
+    tamper_analyzed_sha: Option<String>,
     launch_exit_code: i32,
 }
 
@@ -97,15 +106,29 @@ impl FakeRuntime {
         self.state().run_specs.clear();
     }
 
+    fn clear_existing_images_calls(&self) {
+        self.state().existing_images_calls.clear();
+    }
+
+    fn remove_stored_image(&self, image_ref: &str) {
+        let mut st = self.state();
+        st.existing_images.remove(image_ref);
+        st.existing_images.remove(&format!("{image_ref}:latest"));
+    }
+
     fn set_launch_exit_code(&self, code: i32) {
         self.state().launch_exit_code = code;
     }
 
-    fn find_bind_mount(spec: &ContainerSpec, dst: &str) -> Option<PathBuf> {
+    fn set_tamper_analyzed_sha(&self, forged_sha: Option<String>) {
+        self.state().tamper_analyzed_sha = forged_sha;
+    }
+
+    fn find_bind_mount(spec: &ContainerSpec, dst: &str) -> Option<(PathBuf, bool)> {
         spec.mounts.iter().find_map(|m| {
             if m.destination == Path::new(dst) {
                 match &m.kind {
-                    MountKind::Bind { source } => Some(source.clone()),
+                    MountKind::Bind { source } => Some((source.clone(), m.read_only)),
                     MountKind::Image { .. } => None,
                 }
             } else {
@@ -114,11 +137,7 @@ impl FakeRuntime {
         })
     }
 
-    fn simulate_detect(&self, spec: &ContainerSpec) {
-        let layers_dir = Self::find_bind_mount(spec, "/layers").expect("detect must mount /layers");
-        let workspace_dir =
-            Self::find_bind_mount(spec, "/workspace").expect("detect must mount /workspace");
-
+    fn simulate_detect(&self, layers_dir: &Path, workspace_dir: &Path) {
         let order_exists = layers_dir.join("order.toml").exists();
         let analyzed = fs::read_to_string(layers_dir.join("analyzed.toml"))
             .ok()
@@ -154,11 +173,7 @@ impl FakeRuntime {
         }
     }
 
-    fn simulate_build(&self, spec: &ContainerSpec) {
-        let layers_dir = Self::find_bind_mount(spec, "/layers").expect("build must mount /layers");
-        let workspace_dir =
-            Self::find_bind_mount(spec, "/workspace").expect("build must mount /workspace");
-
+    fn simulate_build(&self, layers_dir: &Path, workspace_dir: &Path) {
         let bp_id = match self.scenario {
             FakeScenario::ToyJq => "hone/toy-jq",
             FakeScenario::MultiLayerTypes => "hone/multi",
@@ -166,8 +181,11 @@ impl FakeRuntime {
         let bp_dir = layers_dir.join(bp_id.replace('/', "_"));
         fs::create_dir_all(&bp_dir).expect("create bp layers dir");
 
-        // Snapshot bp_dir BEFORE buildpack runs (exact state produced by `restore`).
-        let mut snap = BuilderEntrySnapshot::default();
+        // Snapshot bp_dir BEFORE buildpack runs (exact state produced by in-container `restore_layers`).
+        let mut snap = BuilderEntrySnapshot {
+            sbom_launch_exists: layers_dir.join("sbom/launch").exists(),
+            ..Default::default()
+        };
         if let Ok(read_dir) = fs::read_dir(&bp_dir) {
             for entry in read_dir.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
@@ -176,10 +194,17 @@ impl FakeRuntime {
                     let raw = fs::read_to_string(entry.path()).expect("read layer toml");
                     let parsed: LayerToml = toml::from_str(&raw).expect("parse layer toml");
                     snap.layer_tomls.insert(name, parsed);
+                } else if name.contains(".sbom.") {
+                    let raw = fs::read_to_string(entry.path()).expect("read layer sbom");
+                    snap.sbom_contents.insert(name, raw);
                 }
             }
         }
-        self.state().builder_snapshots.push(snap.clone());
+        let tamper_sha = {
+            let mut st = self.state();
+            st.builder_snapshots.push(snap.clone());
+            st.tamper_analyzed_sha.clone()
+        };
 
         match self.scenario {
             FakeScenario::ToyJq => {
@@ -210,6 +235,23 @@ impl FakeRuntime {
                     .expect("write fake jq");
                 }
                 // On hit: intentionally do NOT create jq/ (spec/buildpack.md:319).
+
+                // Simulate a malicious/buggy buildpack tampering with `/layers/analyzed.toml`.
+                if let Some(forged_sha) = tamper_sha {
+                    let analyzed_path = layers_dir.join("analyzed.toml");
+                    let raw = fs::read_to_string(&analyzed_path).expect("read analyzed.toml");
+                    let mut analyzed: AnalyzedToml =
+                        toml::from_str(&raw).expect("parse analyzed.toml");
+                    if let Some(meta) = analyzed.metadata.as_mut() {
+                        for bp in &mut meta.buildpacks {
+                            for layer in bp.layers.values_mut() {
+                                layer.sha = forged_sha.clone();
+                            }
+                        }
+                    }
+                    let rendered = toml::to_string(&analyzed).expect("serialize tampered analyzed");
+                    fs::write(&analyzed_path, rendered).expect("write tampered analyzed.toml");
+                }
             }
             FakeScenario::MultiLayerTypes => {
                 let is_second_build = snap.entries.contains("store.toml");
@@ -245,12 +287,17 @@ impl FakeRuntime {
                     fs::create_dir_all(bp_dir.join("ignored.ignore")).unwrap();
                     fs::write(bp_dir.join("ignored.ignore/junk"), "ignore-me").unwrap();
 
-                    // 5. build=false, cache=false, launch=true (local, NOT daypack_share)
+                    // 5. build=false, cache=false, launch=true (local, NOT daypack_share) + SBOM
                     fs::create_dir_all(bp_dir.join("local-launch/bin")).unwrap();
                     fs::write(bp_dir.join("local-launch/bin/local-tool"), "ll-v1").unwrap();
                     fs::write(
                         bp_dir.join("local-launch.toml"),
                         "[types]\nbuild = false\ncache = false\nlaunch = true\n\n[metadata]\nversion = \"1.0\"\n",
+                    )
+                    .unwrap();
+                    fs::write(
+                        bp_dir.join("local-launch.sbom.cdx.json"),
+                        r#"{"bom":"local-v1"}"#,
                     )
                     .unwrap();
 
@@ -291,16 +338,42 @@ impl ContainerRuntime for FakeRuntime {
         self.state().run_specs.push(spec.clone());
 
         match spec.entrypoint.as_deref() {
-            Some("/cnb/lifecycle/detector") => {
-                self.simulate_detect(spec);
-                Ok(ContainerOutput {
-                    exit_code: 0,
-                    stdout: String::new(),
-                    stderr: String::new(),
-                })
-            }
-            Some("/cnb/lifecycle/builder") => {
-                self.simulate_build(spec);
+            Some(CONTAINER_DAYPACK_PATH)
+                if spec.args.first().map(String::as_str) == Some("creator-lite") =>
+            {
+                let (bin_src, bin_ro) = Self::find_bind_mount(spec, CONTAINER_DAYPACK_PATH)
+                    .expect("creator-lite must mount host daypack binary at /cnb/daypack");
+                assert!(bin_ro, "/cnb/daypack must be mounted read-only");
+                assert!(
+                    bin_src.is_file(),
+                    "/cnb/daypack source must be an existing file: {bin_src:?}"
+                );
+
+                let (layers_dir, layers_ro) = Self::find_bind_mount(spec, "/layers")
+                    .expect("creator-lite must mount /layers");
+                assert!(!layers_ro, "/layers must be mounted read-write");
+                let (workspace_dir, _) = Self::find_bind_mount(spec, "/workspace")
+                    .expect("creator-lite must mount /workspace");
+
+                let cache_dir = spec.env.get("CNB_CACHE_DIR").map(|dst| {
+                    let (src, ro) = Self::find_bind_mount(spec, dst)
+                        .expect("CNB_CACHE_DIR env var must have matching bind mount");
+                    assert!(ro, "CNB_CACHE_DIR must be mounted strictly read-only");
+                    src
+                });
+
+                let raw_shared_layers = cache_dir
+                    .as_ref()
+                    .and_then(|dir| fs::read_to_string(dir.join(SHARED_LAYERS_FILENAME)).ok());
+                self.state().cache_shared_layers_raw.push(raw_shared_layers);
+
+                // Phase 2: detect
+                self.simulate_detect(&layers_dir, &workspace_dir);
+                // Phase 3: real in-process creator::restore_layers
+                creator::restore_layers(&layers_dir, cache_dir.as_deref())?;
+                // Phase 4: build
+                self.simulate_build(&layers_dir, &workspace_dir);
+
                 Ok(ContainerOutput {
                     exit_code: 0,
                     stdout: String::new(),
@@ -316,7 +389,7 @@ impl ContainerRuntime for FakeRuntime {
                 })
             }
             other => Err(DaypackError::ContainerFailed {
-                command: format!("unexpected entrypoint {other:?}"),
+                command: format!("unexpected entrypoint {other:?} args={:?}", spec.args),
                 exit_code: Some(127),
                 stderr: "unknown entrypoint in FakeRuntime".to_string(),
             }),
@@ -327,12 +400,30 @@ impl ContainerRuntime for FakeRuntime {
         let mut st = self.state();
         st.built_images
             .push((layer_dir.to_path_buf(), image_ref.to_string()));
-        st.existing_images.insert(image_ref.to_string());
+        // Simulate Podman's real behavior: untagged build refs are stored with `:latest`.
+        let stored_ref = if image_ref.contains(':') {
+            image_ref.to_string()
+        } else {
+            format!("{image_ref}:latest")
+        };
+        st.existing_images.insert(stored_ref);
         Ok(())
     }
 
-    fn image_exists(&self, image_ref: &str) -> daypack::Result<bool> {
-        Ok(self.state().existing_images.contains(image_ref))
+    fn existing_images(&self, image_refs: &[String]) -> daypack::Result<BTreeSet<String>> {
+        let mut st = self.state();
+        st.existing_images_calls.push(image_refs.to_vec());
+        let matched = image_refs
+            .iter()
+            .filter_map(|req| {
+                let norm_req = normalize_image_ref(req);
+                st.existing_images
+                    .iter()
+                    .any(|stored| normalize_image_ref(stored) == norm_req)
+                    .then(|| norm_req.to_string())
+            })
+            .collect();
+        Ok(matched)
     }
 }
 
@@ -342,7 +433,7 @@ fn assert_send_sync_static<T: Send + Sync + 'static>() {}
 // INV-1: Send + Sync & Typed Error Propagation
 // ---------------------------------------------------------------------------
 
-// Checks INV-1: Public types are Send + Sync + 'static; invalid TOML and missing buildpack dirs return typed DaypackError without panicking.
+// Checks INV-1: Public types (including 010 creator-lite and analyzed metadata models) are Send + Sync + 'static; invalid TOML and missing buildpack dirs return typed DaypackError without panicking.
 #[test]
 fn test_inv1_send_sync_and_typed_errors() {
     assert_send_sync_static::<DaypackError>();
@@ -356,6 +447,11 @@ fn test_inv1_send_sync_and_typed_errors() {
     assert_send_sync_static::<ProjectManifest>();
     assert_send_sync_static::<InspectReport>();
     assert_send_sync_static::<ShareMode>();
+    assert_send_sync_static::<SharedLayer>();
+    assert_send_sync_static::<SharedLayersToml>();
+    assert_send_sync_static::<CreatorLiteOptions>();
+    assert_send_sync_static::<AnalyzedToml>();
+    assert_send_sync_static::<AnalyzedLayersMetadata>();
     assert_send_sync_static::<ContainerSpec>();
     assert_send_sync_static::<ContainerStdio>();
     assert_send_sync_static::<ResolvedBuildConfig>();
@@ -501,12 +597,12 @@ value = "from-project"
 }
 
 // ---------------------------------------------------------------------------
-// INV-3: Strict 6-Phase Ordering & Pure CNB Spec Files
+// INV-3: Single-Container `creator-lite` Ordering & Pure CNB Spec `/layers`
 // ---------------------------------------------------------------------------
 
-// Checks INV-3: build runs analyze -> detect -> restore -> build -> export in order with CNB_EXEC_ENV=development, CNB_PLATFORM_API=0.15, valid analyzed.toml, and pure CNB spec files.
+// Checks INV-3: build spawns exactly 1 container (`/cnb/daypack creator-lite`) running analyze -> detect -> restore -> build -> export with CNB_EXEC_ENV=development, CNB_PLATFORM_API=0.15, valid analyzed.toml, and pure CNB spec files in /layers.
 #[test]
-fn test_inv3_six_phase_ordering_and_pure_cnb_spec() {
+fn test_inv3_single_container_creator_lite_and_pure_cnb_spec() {
     let ws = TempDir::new("inv3-ws");
     let data = TempDir::new("inv3-data");
     let bp = TempDir::new("inv3-bp");
@@ -529,18 +625,22 @@ fn test_inv3_six_phase_ordering_and_pure_cnb_spec() {
         .expect("build succeeds");
 
     let st = rt.state();
-    let entrypoints: Vec<Option<&str>> = st
-        .run_specs
-        .iter()
-        .map(|s| s.entrypoint.as_deref())
-        .collect();
     assert_eq!(
-        entrypoints,
-        vec![
-            Some("/cnb/lifecycle/detector"),
-            Some("/cnb/lifecycle/builder"),
-        ],
-        "build must run detector before builder"
+        st.run_specs.len(),
+        1,
+        "daypack build must spawn exactly 1 container (creator-lite), got {}",
+        st.run_specs.len()
+    );
+    let spec = &st.run_specs[0];
+    assert_eq!(spec.entrypoint.as_deref(), Some(CONTAINER_DAYPACK_PATH));
+    assert_eq!(spec.args, vec!["creator-lite".to_string()]);
+    assert_eq!(
+        spec.env.get("CNB_EXEC_ENV").map(String::as_str),
+        Some("development")
+    );
+    assert_eq!(
+        spec.env.get("CNB_PLATFORM_API").map(String::as_str),
+        Some("0.15")
     );
 
     // analyze must have written valid analyzed.toml BEFORE detect ran, omitting distro
@@ -555,19 +655,25 @@ fn test_inv3_six_phase_ordering_and_pure_cnb_spec() {
     assert!(analyzed.run_image.target.distro.is_none());
     assert_eq!(st.detect_saw_order_toml, vec![true]);
 
-    for spec in &st.run_specs {
-        assert_eq!(
-            spec.env.get("CNB_EXEC_ENV").map(String::as_str),
-            Some("development")
-        );
-        assert_eq!(
-            spec.env.get("CNB_PLATFORM_API").map(String::as_str),
-            Some("0.15")
-        );
-    }
-
-    // Verify pure CNB spec files on disk (parse cleanly into strict CNB structs).
+    // Verify pure CNB spec files on disk (zero non-CNB files inside /layers).
     let project = store.project_paths(ws.path()).expect("project paths");
+    let top_level_entries: BTreeSet<String> = fs::read_dir(&project.layers_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    assert_eq!(
+        top_level_entries,
+        BTreeSet::from([
+            "analyzed.toml".to_string(),
+            "config".to_string(),
+            "group.toml".to_string(),
+            "hone_toy-jq".to_string(),
+            "order.toml".to_string(),
+            "plan.toml".to_string(),
+        ]),
+        "/layers must contain ONLY pure CNB spec files and buildpack dirs"
+    );
+
     let order: OrderToml =
         toml::from_str(&fs::read_to_string(project.layers_dir.join("order.toml")).unwrap())
             .expect("valid order.toml");
@@ -587,12 +693,12 @@ fn test_inv3_six_phase_ordering_and_pure_cnb_spec() {
 }
 
 // ---------------------------------------------------------------------------
-// INV-4: Zero-EROFS & Shared Layer Immutability
+// INV-4: Zero-EROFS, Shared Layer Immutability & Allowlist Security
 // ---------------------------------------------------------------------------
 
-// Checks INV-4: build never mounts shared/ or RO layer images; restore seeds <layer>.toml without [types] only; version bump writes freely under a new digest without mutating prior digest; launch mounts shared layers read_only.
+// Checks INV-4: build never mounts shared/ or exported/ or RO layer images; optional CNB_CACHE_DIR is RO without host paths and omitted in Off mode / empty shared store; version bump writes freely without mutating prior digest; tampered analyzed.toml sha never injects unauthorized LayerBacking; launch mounts shared layers read_only.
 #[test]
-fn test_inv4_zero_erofs_and_shared_layer_immutability() {
+fn test_inv4_zero_erofs_immutability_and_allowlist_security() {
     let ws = TempDir::new("inv4-ws");
     let data = TempDir::new("inv4-data");
     let bp = TempDir::new("inv4-bp");
@@ -600,7 +706,8 @@ fn test_inv4_zero_erofs_and_shared_layer_immutability() {
     fs::write(ws.path().join(".jq-version"), "1.7\n").unwrap();
 
     let rt = FakeRuntime::new(FakeScenario::ToyJq);
-    let daypack = Daypack::new(Store::new(data.path()), rt.clone());
+    let store = Store::new(data.path());
+    let daypack = Daypack::new(store.clone(), rt.clone());
     let opts = BuildOptions {
         workspace: ws.path().to_path_buf(),
         overrides: CliBuildOverrides {
@@ -611,8 +718,13 @@ fn test_inv4_zero_erofs_and_shared_layer_immutability() {
         quiet: true,
     };
 
-    // Build 1: jq 1.7
+    // Build 1 (cold, empty shared/): CNB_CACHE_DIR must NOT be mounted.
     let r1 = daypack.build(&opts).expect("build v1.7");
+    assert!(
+        !rt.state().run_specs[0].env.contains_key("CNB_CACHE_DIR"),
+        "cold build with empty shared/ must not mount CNB_CACHE_DIR"
+    );
+
     let (digest_v1, path_v1) = match &r1.layers[0].backing {
         LayerBacking::Bind { digest, path } => (digest.clone(), path.clone()),
         other => panic!("expected Bind backing, got {other:?}"),
@@ -644,24 +756,41 @@ fn test_inv4_zero_erofs_and_shared_layer_immutability() {
             .contains("jq-1.7.1")
     );
 
-    // Check what builder saw during Build 2.
+    // Check what builder saw during Build 2 and verify zero shared/ or exported/ mounts.
     {
         let st = rt.state();
         let shared_root = data.path().join("shared");
+        let project = store.project_paths(ws.path()).unwrap();
         for spec in &st.run_specs {
             for mount in &spec.mounts {
                 match &mount.kind {
                     MountKind::Bind { source } => {
                         assert!(
                             !source.starts_with(&shared_root),
-                            "build/detect must NEVER mount shared/: {source:?}"
+                            "build must NEVER mount shared/: {source:?}"
+                        );
+                        assert!(
+                            !source.starts_with(&project.exported_dir),
+                            "build must NEVER mount projects/<hash>/exported/: {source:?}"
                         );
                     }
                     MountKind::Image { reference } => {
-                        panic!("build/detect must NEVER mount OCI layer image: {reference}");
+                        panic!("build must NEVER mount OCI layer image: {reference}");
                     }
                 }
             }
+        }
+
+        // If CNB_CACHE_DIR was mounted on Build 2, verify shared-layers.toml contains ZERO host paths.
+        if let Some(Some(raw)) = st.cache_shared_layers_raw.get(1) {
+            assert!(
+                !raw.contains(&data.path().to_string_lossy().to_string()),
+                "shared-layers.toml must NEVER leak host data_dir paths"
+            );
+            assert!(
+                !raw.contains(&shared_root.to_string_lossy().to_string()),
+                "shared-layers.toml must NEVER leak host shared/ paths"
+            );
         }
 
         let snap_v2 = &st.builder_snapshots[1];
@@ -686,7 +815,19 @@ fn test_inv4_zero_erofs_and_shared_layer_immutability() {
         );
     }
 
-    // Launch must mount the shared layer strictly read-only.
+    // Tamper check: rogue buildpack rewrites analyzed.toml sha -> "/etc/shadow" on a warm reuse build.
+    // Host export must reject the forged sha and never inject an unauthorized LayerBacking.
+    rt.set_tamper_analyzed_sha(Some("/etc/shadow".to_string()));
+    let r_tampered = daypack.build(&opts).expect("tampered build does not panic");
+    rt.set_tamper_analyzed_sha(None);
+    assert!(
+        r_tampered.manifest.layers.is_empty(),
+        "forged analyzed.toml sha must never be accepted as a valid LayerBacking"
+    );
+
+    // Rebuild cleanly so manifest is populated again, then verify launch mounts shared layer RO.
+    let r_clean = daypack.build(&opts).expect("clean warm build succeeds");
+    assert_eq!(r_clean.layers.len(), 1);
     rt.clear_run_specs();
     daypack
         .exec(
@@ -707,12 +848,26 @@ fn test_inv4_zero_erofs_and_shared_layer_immutability() {
 }
 
 // ---------------------------------------------------------------------------
-// INV-5: Cross-Project Reuse & Share-Mode Soundness
+// INV-5: Cross-Project Reuse, Share-Mode Soundness & Batched Image Probing
 // ---------------------------------------------------------------------------
 
-// Checks INV-5: Project 2 reuses Project 1's shared layer with zero rebuild/re-export in Bind and Image modes; switching ShareMode never leaves an unbacked <layer>.toml behind.
+// Checks INV-5: Project 2 reuses Project 1's shared layer with zero rebuild/re-export in Bind and Image modes; switching ShareMode never leaves an unbacked <layer>.toml; Image mode calls existing_images 0 times on cold builds (no image refs) and at most once batched with all deduplicated candidate refs when >= 1 exist (handling partial misses & :latest); Off/Bind never call existing_images.
 #[test]
-fn test_inv5_cross_project_reuse_and_share_mode_switching() {
+fn test_inv5_cross_project_reuse_share_modes_and_batched_image_probing() {
+    // Verify `:latest` tag normalization contract directly.
+    assert_eq!(
+        normalize_image_ref("localhost/cnb-layer/abc123:latest"),
+        "localhost/cnb-layer/abc123"
+    );
+    assert_eq!(
+        normalize_image_ref("localhost/cnb-layer/abc123"),
+        "localhost/cnb-layer/abc123"
+    );
+    assert_eq!(
+        normalize_image_ref("localhost/cnb-layer/abc123:v2"),
+        "localhost/cnb-layer/abc123:v2"
+    );
+
     let repo_a = TempDir::new("inv5-repo-a");
     let repo_b = TempDir::new("inv5-repo-b");
     let data = TempDir::new("inv5-data");
@@ -733,7 +888,8 @@ fn test_inv5_cross_project_reuse_and_share_mode_switching() {
         quiet: true,
     };
 
-    // Part A: Bind mode cross-project reuse.
+    // Part A: Bind mode cross-project reuse (0 existing_images calls).
+    rt.clear_existing_images_calls();
     let a_bind = daypack
         .build(&make_opts(repo_a.path(), ShareMode::Bind))
         .unwrap();
@@ -748,38 +904,123 @@ fn test_inv5_cross_project_reuse_and_share_mode_switching() {
         "Repo B must reuse Repo A's shared Bind layer"
     );
     assert_eq!(b_bind.layers[0].backing, a_bind.layers[0].backing);
+    assert!(
+        rt.state().existing_images_calls.is_empty(),
+        "Bind mode must never call existing_images"
+    );
 
-    // Part B: Image mode cross-project reuse (exactly 1 build_layer_image call across both repos).
-    let a_img = daypack
+    // Part B: Image mode — cold build with 0 image refs must make 0 existing_images calls!
+    rt.clear_existing_images_calls();
+    let a_img_171 = daypack
         .build(&make_opts(repo_a.path(), ShareMode::Image))
         .unwrap();
-    assert_eq!(a_img.layers[0].outcome, LayerOutcome::Built);
-    assert!(matches!(
-        a_img.layers[0].backing,
-        LayerBacking::Image { .. }
-    ));
+    assert_eq!(a_img_171.layers[0].outcome, LayerOutcome::Built);
+    let img_ref_171 = match &a_img_171.layers[0].backing {
+        LayerBacking::Image { reference, .. } => reference.clone(),
+        other => panic!("expected Image backing, got {other:?}"),
+    };
+    assert!(
+        rt.state().existing_images_calls.is_empty(),
+        "Image mode cold build with zero candidate image refs must not spawn existing_images"
+    );
     assert_eq!(rt.state().built_images.len(), 1);
 
+    // Build a second version (1.7) in Repo A so shared/ now holds 2 image-backed versions.
+    fs::write(repo_a.path().join(".jq-version"), "1.7\n").unwrap();
+    rt.clear_existing_images_calls();
+    let a_img_17 = daypack
+        .build(&make_opts(repo_a.path(), ShareMode::Image))
+        .unwrap();
+    assert_eq!(a_img_17.layers[0].outcome, LayerOutcome::Built);
+    let img_ref_17 = match &a_img_17.layers[0].backing {
+        LayerBacking::Image { reference, .. } => reference.clone(),
+        other => panic!("expected Image backing, got {other:?}"),
+    };
+    assert_eq!(rt.state().built_images.len(), 2);
+    assert_eq!(
+        rt.state().existing_images_calls.len(),
+        1,
+        "Image mode build with prior manifest + shared entry must deduplicate into 1 existing_images call"
+    );
+    assert_eq!(
+        rt.state().existing_images_calls[0],
+        vec![img_ref_171.clone()]
+    );
+
+    // Repo B requests 1.7.1 (with 2 image entries in shared/): must reuse in 1 batched call with BOTH refs.
+    rt.clear_existing_images_calls();
     let b_img = daypack
         .build(&make_opts(repo_b.path(), ShareMode::Image))
         .unwrap();
     assert_eq!(
         b_img.layers[0].outcome,
         LayerOutcome::Reused,
-        "Repo B must reuse Repo A's shared OCI Image layer"
+        "Repo B must reuse Repo A's shared OCI Image layer for 1.7.1"
     );
-    assert_eq!(b_img.layers[0].backing, a_img.layers[0].backing);
+    assert_eq!(b_img.layers[0].backing, a_img_171.layers[0].backing);
     assert_eq!(
         rt.state().built_images.len(),
-        1,
+        2,
         "cross-project reuse must not rebuild the OCI layer image"
     );
+    assert_eq!(
+        rt.state().existing_images_calls.len(),
+        1,
+        "Image mode reuse across multiple shared layers must batch into 1 existing_images call"
+    );
+    let probed: BTreeSet<String> = rt.state().existing_images_calls[0]
+        .iter()
+        .cloned()
+        .collect();
+    assert_eq!(
+        probed,
+        BTreeSet::from([img_ref_17.clone(), img_ref_171.clone()]),
+        "single batched call must probe all deduplicated candidate image refs"
+    );
 
-    // Part C: Switching Repo A from Image -> Off must rebuild locally, never reusing an unbacked image toml.
+    // Partial-miss resilience: prune 1.7 from Podman storage while 1.7.1 still exists.
+    // Repo B (wanting 1.7.1) still reuses 1.7.1 in 1 batched call; Repo A (wanting 1.7) cleanly rebuilds 1.7!
+    rt.remove_stored_image(&img_ref_17);
+    rt.clear_existing_images_calls();
+    let b_after_prune = daypack
+        .build(&make_opts(repo_b.path(), ShareMode::Image))
+        .unwrap();
+    assert_eq!(b_after_prune.layers[0].outcome, LayerOutcome::Reused);
+    assert_eq!(rt.state().existing_images_calls.len(), 1);
+
+    rt.clear_existing_images_calls();
+    let a_after_prune = daypack
+        .build(&make_opts(repo_a.path(), ShareMode::Image))
+        .unwrap();
+    assert_eq!(
+        a_after_prune.layers[0].outcome,
+        LayerOutcome::Built,
+        "pruned image ref must trigger clean rebuild instead of broken reuse"
+    );
+    assert_eq!(rt.state().existing_images_calls.len(), 1);
+
+    // Part C: Switching Repo A from Image -> Off must rebuild locally, never mount CNB_CACHE_DIR, and never call existing_images.
+    rt.clear_run_specs();
+    rt.clear_existing_images_calls();
     let a_off = daypack
         .build(&make_opts(repo_a.path(), ShareMode::Off))
         .unwrap();
     assert_eq!(a_off.layers[0].outcome, LayerOutcome::Built);
+    assert!(
+        rt.state().existing_images_calls.is_empty(),
+        "Off mode must never call existing_images"
+    );
+    assert!(
+        !rt.state().run_specs[0].env.contains_key("CNB_CACHE_DIR"),
+        "Off mode must NEVER set CNB_CACHE_DIR"
+    );
+    assert!(
+        !rt.state().run_specs[0]
+            .mounts
+            .iter()
+            .any(|m| m.destination == Path::new(CONTAINER_CACHE_DIR)),
+        "Off mode must NEVER mount CNB_CACHE_DIR"
+    );
     match &a_off.layers[0].backing {
         LayerBacking::Local { path } => {
             assert!(
@@ -795,7 +1036,7 @@ fn test_inv5_cross_project_reuse_and_share_mode_switching() {
 // INV-6: Exact 8-Row CNB Layer Types Restoration & Launch Hygiene
 // ---------------------------------------------------------------------------
 
-// Checks INV-6: restore preserves cache=true (stripping [types]) and store.toml, removes *.ignore and other cache=false layers; export records only launch=true; launch mounts only config/metadata.toml + manifest.layers.
+// Checks INV-6: in-container restore_layers preserves cache=true (stripping [types]) and store.toml, removes *.ignore and other cache=false layers, restores prior local launch layer metadata + SBOM via analyzed.toml and /layers/sbom/launch/ (cleaning up sbom/launch/); export records only launch=true; launch mounts only config/metadata.toml + manifest.layers.
 #[test]
 fn test_inv6_eight_row_layer_types_and_launch_hygiene() {
     let ws = TempDir::new("inv6-ws");
@@ -878,7 +1119,7 @@ fn test_inv6_eight_row_layer_types_and_launch_hygiene() {
         );
     }
 
-    // Build 2: inspect exact state restore handed to builder.
+    // Build 2: inspect exact state in-container restore_layers handed to builder.
     let r2 = daypack.build(&opts).expect("build 2");
     let snap2 = rt.state().builder_snapshots[1].clone();
 
@@ -921,6 +1162,18 @@ fn test_inv6_eight_row_layer_types_and_launch_hygiene() {
     assert!(
         snap2.layer_tomls["local-launch.toml"].types.is_none(),
         "local-launch.toml must be restored with [types] stripped"
+    );
+    assert_eq!(
+        snap2
+            .sbom_contents
+            .get("local-launch.sbom.cdx.json")
+            .map(String::as_str),
+        Some(r#"{"bom":"local-v1"}"#),
+        "prior local layer SBOM must be restored via /layers/sbom/launch/"
+    );
+    assert!(
+        !snap2.sbom_launch_exists,
+        "restore_layers must clean up /layers/sbom/launch/ staging before builder"
     );
 
     let local_report = r2
@@ -1011,7 +1264,7 @@ fn test_inv7_workspace_isolation_and_non_destructive_clean() {
 // INV-8: Idempotent Launch & Read-Only Inspect
 // ---------------------------------------------------------------------------
 
-// Checks INV-8: shell/exec read manifest.toml directly without detect/build, return NotBuilt when unbuilt, invoke /cnb/lifecycle/launcher; inspect is read-only and reports project_dir, manifest, and buildpacks.
+// Checks INV-8: shell/exec read manifest.toml directly without invoking creator-lite, return NotBuilt when unbuilt, invoke /cnb/lifecycle/launcher; inspect is read-only and reports project_dir, manifest, and buildpacks.
 #[test]
 fn test_inv8_idempotent_launch_and_readonly_inspect() {
     let ws = TempDir::new("inv8-ws");

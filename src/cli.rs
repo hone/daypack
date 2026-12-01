@@ -6,8 +6,8 @@ use clap::{Args, Parser, Subcommand};
 
 use daypack::cnb::{self, CliBuildOverrides};
 use daypack::{
-    BuildOptions, BuildReport, ContainerStdio, Daypack, DaypackError, InspectReport, LayerBacking,
-    LayerOutcome, PodmanRuntime, ShareMode, Store,
+    BuildOptions, BuildReport, ContainerStdio, CreatorLiteOptions, Daypack, DaypackError,
+    InspectReport, LayerBacking, LayerOutcome, PodmanRuntime, ShareMode, Store, creator,
 };
 
 #[derive(Debug, Parser)]
@@ -41,6 +41,8 @@ enum Command {
     Inspect,
     /// Remove per-project state under projects/<hash>/ without touching /workspace or shared/.
     Clean(CleanArgs),
+    /// In-container orchestrator running detect -> restore -> build (invoked by `daypack build`).
+    CreatorLite(CreatorLiteArgs),
 }
 
 #[derive(Debug, Args)]
@@ -80,6 +82,25 @@ struct CleanArgs {
     include_home: bool,
 }
 
+#[derive(Debug, Args)]
+struct CreatorLiteArgs {
+    /// Path to CNB /layers directory.
+    #[arg(long, env = "CNB_LAYERS_DIR", default_value = "/layers")]
+    layers: PathBuf,
+
+    /// Optional read-only CNB cache directory containing `shared-layers.toml` and `sboms/`.
+    #[arg(long, env = "CNB_CACHE_DIR")]
+    cache_dir: Option<PathBuf>,
+
+    /// Path to unmodified CNB `detector` binary.
+    #[arg(long, default_value = "/cnb/lifecycle/detector")]
+    detector: PathBuf,
+
+    /// Path to unmodified CNB `builder` binary.
+    #[arg(long, default_value = "/cnb/lifecycle/builder")]
+    builder: PathBuf,
+}
+
 fn parse_env_pair(raw: &str) -> Result<(String, String), String> {
     let Some((k, v)) = raw.split_once('=') else {
         return Err(format!("expected KEY=VALUE, got `{raw}`"));
@@ -106,17 +127,27 @@ pub fn run() -> ExitCode {
     }
 }
 
-fn execute(cli: Cli) -> Result<i32, DaypackError> {
-    let data_dir = match cli.data_dir {
+fn build_platform(data_dir: Option<PathBuf>) -> Result<Daypack<PodmanRuntime>, DaypackError> {
+    let dir = match data_dir {
         Some(dir) => dir,
         None => Store::default_data_dir()?,
     };
-    let store = Store::new(data_dir);
-    let runtime = PodmanRuntime::new();
-    let daypack = Daypack::new(store, runtime);
+    Ok(Daypack::new(Store::new(dir), PodmanRuntime::new()))
+}
 
+fn execute(cli: Cli) -> Result<i32, DaypackError> {
     match cli.command {
+        Command::CreatorLite(args) => {
+            creator::run_creator_lite(&CreatorLiteOptions {
+                layers_dir: args.layers,
+                cache_dir: args.cache_dir,
+                detector_path: args.detector,
+                builder_path: args.builder,
+            })?;
+            Ok(0)
+        }
         Command::Build(args) => {
+            let daypack = build_platform(cli.data_dir)?;
             let env: BTreeMap<String, String> = args.env.into_iter().collect();
             let report = daypack.build(&BuildOptions {
                 workspace: cli.workspace,
@@ -131,17 +162,19 @@ fn execute(cli: Cli) -> Result<i32, DaypackError> {
             print_build_report(&report);
             Ok(0)
         }
-        Command::Shell => daypack.shell(&cli.workspace),
-        Command::Exec(args) => {
-            daypack.exec(&cli.workspace, &args.command, ContainerStdio::Interactive)
-        }
+        Command::Shell => build_platform(cli.data_dir)?.shell(&cli.workspace),
+        Command::Exec(args) => build_platform(cli.data_dir)?.exec(
+            &cli.workspace,
+            &args.command,
+            ContainerStdio::Interactive,
+        ),
         Command::Inspect => {
-            let report = daypack.inspect(&cli.workspace)?;
+            let report = build_platform(cli.data_dir)?.inspect(&cli.workspace)?;
             print_inspect_report(&report);
             Ok(0)
         }
         Command::Clean(args) => {
-            let removed = daypack.clean(&cli.workspace, args.include_home)?;
+            let removed = build_platform(cli.data_dir)?.clean(&cli.workspace, args.include_home)?;
             println!("cleaned project state: {}", removed.display());
             Ok(0)
         }
@@ -154,11 +187,9 @@ fn print_build_report(report: &BuildReport) {
     println!("  image:      {}", report.manifest.image);
     println!("  share-mode: {}", report.manifest.share_mode);
     println!(
-        "  timings:    analyze={:.1}ms detect={:.1}ms restore={:.1}ms build={:.1}ms export={:.1}ms total={:.1}ms",
+        "  timings:    analyze={:.1}ms creator-lite={:.1}ms export={:.1}ms total={:.1}ms",
         report.timings.analyze.as_secs_f64() * 1000.0,
-        report.timings.detect.as_secs_f64() * 1000.0,
-        report.timings.restore.as_secs_f64() * 1000.0,
-        report.timings.build.as_secs_f64() * 1000.0,
+        report.timings.creator_lite.as_secs_f64() * 1000.0,
         report.timings.export.as_secs_f64() * 1000.0,
         report.timings.total.as_secs_f64() * 1000.0,
     );

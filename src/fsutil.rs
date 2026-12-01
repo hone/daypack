@@ -1,6 +1,8 @@
 use std::fs;
 use std::io;
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::Serialize;
@@ -115,6 +117,83 @@ pub(crate) fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
 
     // Apply directory mode after populating children so read-only directories copy cleanly.
     fs::set_permissions(dst, src_meta.permissions()).map_err(io_err(dst))?;
+    Ok(())
+}
+
+/// Extracts a numeric exit code from a process [`ExitStatus`] (using `128 + signal` on Unix signals).
+pub(crate) fn status_exit_code(status: ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        code
+    } else if let Some(sig) = status.signal() {
+        128 + sig
+    } else {
+        1
+    }
+}
+
+/// Extracts `<layer>` from a `<layer>.toml` filename, ignoring CNB reserved files (`store`, `launch`, `build`).
+pub(crate) fn layer_name_from_toml(file_name: &str) -> Option<&str> {
+    let stem = file_name.strip_suffix(".toml")?;
+    if matches!(stem, "store" | "launch" | "build") {
+        return None;
+    }
+    Some(stem)
+}
+
+/// Returns `true` if `dir` contains at least one `<layer>.sbom.<ext>` file.
+pub(crate) fn has_layer_sboms(dir: &Path, layer: &str) -> Result<bool> {
+    let prefix = format!("{layer}.sbom.");
+    for entry in sorted_dir_entries_if_exists(dir)? {
+        let path = entry.path();
+        if path.is_file() && entry.file_name().to_string_lossy().starts_with(&prefix) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Copies every `<layer>.sbom.<ext>` file from `src_dir` into standard CNB launch SBOM staging
+/// (`<sbom_launch_root>/<escaped_bp>/<layer>/sbom.<ext>`).
+pub(crate) fn stage_layer_sboms_to_launch(
+    src_dir: &Path,
+    sbom_launch_root: &Path,
+    escaped_bp: &str,
+    layer: &str,
+) -> Result<()> {
+    let prefix = format!("{layer}.sbom.");
+    for entry in sorted_dir_entries_if_exists(src_dir)? {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if let Some(ext) = name.strip_prefix(&prefix) {
+            let dst = sbom_launch_root
+                .join(escaped_bp)
+                .join(layer)
+                .join(format!("sbom.{ext}"));
+            let bytes = fs::read(&path).map_err(io_err(&path))?;
+            atomic_write(&dst, &bytes)?;
+        }
+    }
+    Ok(())
+}
+
+/// Copies every `sbom.<ext>` file from CNB launch SBOM staging (`staging_dir`) into
+/// `<bp_dir>/<layer>.sbom.<ext>`.
+pub(crate) fn restore_launch_sboms(staging_dir: &Path, bp_dir: &Path, layer: &str) -> Result<()> {
+    for entry in sorted_dir_entries_if_exists(staging_dir)? {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if let Some(ext) = name.strip_prefix("sbom.") {
+            let bytes = fs::read(&path).map_err(io_err(&path))?;
+            let dst = bp_dir.join(format!("{layer}.sbom.{ext}"));
+            atomic_write(&dst, &bytes)?;
+        }
+    }
     Ok(())
 }
 

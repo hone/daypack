@@ -88,9 +88,9 @@ pub struct ProjectManifest {
     pub layers: Vec<LaunchLayerMount>,
 }
 
-/// A discovered shared layer candidate under `shared/<escaped-bp>/<layer>/<sha>/`.
+/// A discovered shared layer under `shared/<escaped-bp>/<layer>/<sha>/`.
 #[derive(Debug, Clone, PartialEq)]
-pub struct SharedCandidate {
+pub struct SharedLayer {
     /// Escaped buildpack ID.
     pub buildpack: String,
     /// Layer name.
@@ -270,12 +270,13 @@ impl Store {
         Ok(hex_encode(&hasher.finalize()))
     }
 
-    /// Scans `shared/<escaped-bp>/*/*/layer.toml` for entries that have a valid artifact for `share_mode`.
-    pub fn list_shared_candidates(
+    /// Scans `shared/<escaped-bp>/*/*/layer.toml` for entries that have a valid artifact for `share_mode`,
+    /// ordered most recently written first (tie-broken by digest descending).
+    pub fn list_shared_layers(
         &self,
         escaped_bp: &str,
         share_mode: ShareMode,
-    ) -> Result<Vec<SharedCandidate>> {
+    ) -> Result<Vec<SharedLayer>> {
         if share_mode == ShareMode::Off {
             return Ok(Vec::new());
         }
@@ -285,7 +286,7 @@ impl Store {
             return Ok(Vec::new());
         }
 
-        let mut ranked: Vec<(SystemTime, SharedCandidate)> = Vec::new();
+        let mut ranked: Vec<(SystemTime, SharedLayer)> = Vec::new();
         for layer_entry in fsutil::sorted_dir_entries_if_exists(&bp_shared)? {
             if !layer_entry.path().is_dir() {
                 continue;
@@ -340,7 +341,7 @@ impl Store {
 
                 ranked.push((
                     mtime,
-                    SharedCandidate {
+                    SharedLayer {
                         buildpack: escaped_bp.to_string(),
                         layer: layer_name.clone(),
                         digest,
@@ -354,6 +355,29 @@ impl Store {
         // Most recently written first, breaking ties deterministically by digest descending.
         ranked.sort_by(|(t1, c1), (t2, c2)| t2.cmp(t1).then_with(|| c2.digest.cmp(&c1.digest)));
         Ok(ranked.into_iter().map(|(_, c)| c).collect())
+    }
+
+    /// Scans all buildpacks under `shared/` for entries matching `share_mode`,
+    /// preserving per-buildpack recency ordering.
+    pub fn list_all_shared_layers(&self, share_mode: ShareMode) -> Result<Vec<SharedLayer>> {
+        if share_mode == ShareMode::Off {
+            return Ok(Vec::new());
+        }
+
+        let shared_root = self.data_dir.join("shared");
+        if !shared_root.is_dir() {
+            return Ok(Vec::new());
+        }
+
+        let mut all = Vec::new();
+        for bp_entry in fsutil::sorted_dir_entries_if_exists(&shared_root)? {
+            if !bp_entry.path().is_dir() {
+                continue;
+            }
+            let escaped_bp = bp_entry.file_name().to_string_lossy().to_string();
+            all.extend(self.list_shared_layers(&escaped_bp, share_mode)?);
+        }
+        Ok(all)
     }
 
     /// Promotes `src_layer_dir` into `shared/<escaped-bp>/<layer>/<digest>/content/` (write-once/immutable) and writes `layer.toml`.
@@ -696,7 +720,7 @@ mod tests {
         assert_eq!(entry_names, vec!["content", "layer.toml"]);
 
         let candidates = store
-            .list_shared_candidates("hone_toy-jq", ShareMode::Bind)
+            .list_shared_layers("hone_toy-jq", ShareMode::Bind)
             .unwrap();
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].digest, digest);
@@ -709,7 +733,52 @@ mod tests {
         // Image mode must NOT return a Bind-only entry.
         assert!(
             store
-                .list_shared_candidates("hone_toy-jq", ShareMode::Image)
+                .list_shared_layers("hone_toy-jq", ShareMode::Image)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn list_all_shared_layers_aggregates_multiple_buildpacks() {
+        let data = TestTempDir::new("all-shared-data");
+        let src_a = TestTempDir::new("all-shared-a");
+        let src_b = TestTempDir::new("all-shared-b");
+        fs::write(src_a.path().join("jq"), "jq-bin").unwrap();
+        fs::write(src_b.path().join("rustc"), "rustc-bin").unwrap();
+
+        let store = Store::new(data.path());
+        store
+            .store_shared_bind(
+                "hone_toy-jq",
+                "jq",
+                "dig-a",
+                src_a.path(),
+                &LayerToml::default(),
+            )
+            .unwrap();
+        store
+            .store_shared_bind(
+                "hone_rust",
+                "toolchain",
+                "dig-b",
+                src_b.path(),
+                &LayerToml::default(),
+            )
+            .unwrap();
+
+        let all = store.list_all_shared_layers(ShareMode::Bind).unwrap();
+        let keys: Vec<(&str, &str)> = all
+            .iter()
+            .map(|l| (l.buildpack.as_str(), l.layer.as_str()))
+            .collect();
+        assert_eq!(
+            keys,
+            vec![("hone_rust", "toolchain"), ("hone_toy-jq", "jq")]
+        );
+        assert!(
+            store
+                .list_all_shared_layers(ShareMode::Off)
                 .unwrap()
                 .is_empty()
         );

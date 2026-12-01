@@ -4,6 +4,8 @@
 
 /// Pure CNB specification data models and build configuration precedence.
 pub mod cnb;
+/// In-container `creator-lite` orchestrator (`detect` → `restore` → `build`).
+pub mod creator;
 /// Typed error hierarchy for `daypack`.
 pub mod error;
 pub(crate) mod fsutil;
@@ -14,15 +16,16 @@ pub mod runtime;
 /// Host filesystem storage for project state and immutable content-addressed shared layers.
 pub mod store;
 
+pub use creator::{CreatorLiteOptions, SharedLayerEntry, SharedLayersToml};
 pub use error::{DaypackError, Result};
 pub use lifecycle::{
     BuildOptions, BuildReport, Daypack, InspectReport, LayerOutcome, LayerReport, PhaseTimings,
 };
 pub use runtime::{
     ContainerOutput, ContainerRuntime, ContainerSpec, ContainerStdio, MountKind, MountSpec,
-    PodmanRuntime,
+    PodmanRuntime, normalize_image_ref,
 };
 pub use store::{
     LaunchLayerMount, LayerBacking, ProjectLock, ProjectManifest, ProjectPaths, ShareMode,
-    SharedCandidate, Store,
+    SharedLayer, Store,
 };

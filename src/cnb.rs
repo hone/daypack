@@ -259,12 +259,58 @@ pub struct PlanRequire {
     pub metadata: toml::Table,
 }
 
-/// Minimal CNB `analyzed.toml` written by host-side `analyze` (`spec/platform.md#analyzedtoml-toml`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// CNB `analyzed.toml` written by `analyze`, updated by `restore`, and read by `detector`/`builder`/`export`
+/// (`spec/platform.md#analyzedtoml-toml`, `lifecycle/platform/files/analyzed.go:13-29`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AnalyzedToml {
     /// Target run-image metadata so `detector`/`builder` populate `CNB_TARGET_*`.
     #[serde(rename = "run-image")]
     pub run_image: AnalyzedRunImage,
+    /// Optional `[metadata]` table carrying previous/restored launch layer metadata and opaque handles (`sha`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<AnalyzedLayersMetadata>,
+}
+
+/// `[metadata]` table inside `analyzed.toml` (`lifecycle/platform/files/analyzed.go:67-76`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AnalyzedLayersMetadata {
+    /// Per-buildpack launch layer metadata (`[[metadata.buildpacks]]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub buildpacks: Vec<AnalyzedBuildpackMetadata>,
+}
+
+/// A `[[metadata.buildpacks]]` entry inside `analyzed.toml` (`lifecycle/buildpack/files.go:279-284`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AnalyzedBuildpackMetadata {
+    /// Buildpack ID (`key` in CNB `spec/platform.md:1589`).
+    pub key: String,
+    /// Buildpack version.
+    #[serde(default)]
+    pub version: String,
+    /// Launch layer entries keyed by layer name (`[metadata.buildpacks.layers.<name>]`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub layers: BTreeMap<String, AnalyzedLayerMetadata>,
+}
+
+/// A `[metadata.buildpacks.layers.<name>]` entry inside `analyzed.toml`
+/// (`lifecycle/buildpack/files.go:286-289`, `lifecycle/buildpack/layermetadata.go:13-18`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AnalyzedLayerMetadata {
+    /// Opaque handle or content digest identifying the backing layer artifact.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sha: String,
+    /// Free-form layer `[metadata]` table (`toml:"metadata"` in Go `lifecycle`).
+    #[serde(default, skip_serializing_if = "toml::Table::is_empty")]
+    pub metadata: toml::Table,
+    /// Whether the layer is a build layer.
+    #[serde(default)]
+    pub build: bool,
+    /// Whether the layer is a launch layer.
+    #[serde(default)]
+    pub launch: bool,
+    /// Whether the layer is a cache layer.
+    #[serde(default)]
+    pub cache: bool,
 }
 
 /// `[run-image]` section of `analyzed.toml`.
