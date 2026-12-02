@@ -19,7 +19,8 @@ pub mod store;
 pub use creator::{CreatorLiteOptions, SharedLayerEntry, SharedLayersToml};
 pub use error::{DaypackError, Result};
 pub use lifecycle::{
-    BuildOptions, BuildReport, Daypack, InspectReport, LayerOutcome, LayerReport, PhaseTimings,
+    BuildOptions, BuildPhaseTimings, BuildReport, CreatorMode, Daypack, InspectReport,
+    LayerOutcome, LayerReport, PhaseTimings, ResolvedCreator, default_creator_image,
 };
 pub use runtime::{
     ContainerOutput, ContainerRuntime, ContainerSpec, ContainerStdio, MountKind, MountSpec,

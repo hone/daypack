@@ -9,13 +9,14 @@ use daypack::cnb::{
     LayerToml, OrderToml, PlanToml, ProjectDescriptor, ResolvedBuildConfig,
 };
 use daypack::creator::{
-    self, CONTAINER_CACHE_DIR, CONTAINER_DAYPACK_PATH, SHARED_LAYERS_FILENAME, SharedLayersToml,
+    self, CONTAINER_CACHE_DIR, CONTAINER_DAYPACK_IMAGE_DIR, CONTAINER_DAYPACK_IMAGE_ENTRYPOINT,
+    CONTAINER_DAYPACK_PATH, SHARED_LAYERS_FILENAME, SharedLayersToml,
 };
 use daypack::{
-    BuildOptions, BuildReport, ContainerOutput, ContainerRuntime, ContainerSpec, ContainerStdio,
-    CreatorLiteOptions, Daypack, DaypackError, InspectReport, LayerBacking, LayerOutcome,
-    LayerReport, MountKind, PhaseTimings, PodmanRuntime, ProjectManifest, ShareMode, SharedLayer,
-    Store, normalize_image_ref,
+    BuildOptions, BuildPhaseTimings, BuildReport, ContainerOutput, ContainerRuntime, ContainerSpec,
+    ContainerStdio, CreatorLiteOptions, CreatorMode, Daypack, DaypackError, InspectReport,
+    LayerBacking, LayerOutcome, LayerReport, MountKind, PhaseTimings, PodmanRuntime,
+    ProjectManifest, ResolvedCreator, ShareMode, SharedLayer, Store, normalize_image_ref,
 };
 
 // ---------------------------------------------------------------------------
@@ -56,6 +57,12 @@ fn write_fixture_buildpack(dir: &Path, id: &str, version: &str) {
     fs::write(dir.join("buildpack.toml"), toml).expect("write buildpack.toml");
 }
 
+fn write_fake_elf(dir: &Path, name: &str) -> PathBuf {
+    let path = dir.join(name);
+    fs::write(&path, b"\x7fELF\x02\x01\x01\x00fake-linux-elf").expect("write synthetic ELF");
+    path
+}
+
 #[derive(Debug, Clone, Default)]
 struct BuilderEntrySnapshot {
     entries: BTreeSet<String>,
@@ -74,6 +81,7 @@ enum FakeScenario {
 struct FakeState {
     run_specs: Vec<ContainerSpec>,
     built_images: Vec<(PathBuf, String)>,
+    pulled_images: Vec<String>,
     existing_images: BTreeSet<String>,
     existing_images_calls: Vec<Vec<String>>,
     detect_saw_order_toml: Vec<bool>,
@@ -108,6 +116,23 @@ impl FakeRuntime {
 
     fn clear_existing_images_calls(&self) {
         self.state().existing_images_calls.clear();
+    }
+
+    fn clear_pulled_images(&self) {
+        self.state().pulled_images.clear();
+    }
+
+    fn find_image_mount(spec: &ContainerSpec, dst: &str) -> Option<(String, bool)> {
+        spec.mounts.iter().find_map(|m| {
+            if m.destination == Path::new(dst) {
+                match &m.kind {
+                    MountKind::Image { reference } => Some((reference.clone(), m.read_only)),
+                    MountKind::Bind { .. } => None,
+                }
+            } else {
+                None
+            }
+        })
     }
 
     fn remove_stored_image(&self, image_ref: &str) {
@@ -380,6 +405,84 @@ impl ContainerRuntime for FakeRuntime {
                     stderr: String::new(),
                 })
             }
+            Some(CONTAINER_DAYPACK_IMAGE_ENTRYPOINT)
+                if spec.args.first().map(String::as_str) == Some("creator-lite") =>
+            {
+                let (image_ref, img_ro) = Self::find_image_mount(spec, CONTAINER_DAYPACK_IMAGE_DIR)
+                    .expect("creator-image must mount OCI image at /cnb/daypack-bin");
+                assert!(img_ro, "/cnb/daypack-bin must be mounted read-only");
+
+                let norm_req = normalize_image_ref(&image_ref);
+                let present = self
+                    .state()
+                    .existing_images
+                    .iter()
+                    .any(|stored| normalize_image_ref(stored) == norm_req);
+                if !present {
+                    // Simulate Podman 6.2.0 missing `--mount type=image` behavior (exit 126).
+                    return Ok(ContainerOutput {
+                        exit_code: 126,
+                        stdout: String::new(),
+                        stderr: format!(
+                            "Error: creating image volume \"{image_ref}\":\"{CONTAINER_DAYPACK_IMAGE_DIR}\": {image_ref}: image not known"
+                        ),
+                    });
+                }
+
+                let (layers_dir, layers_ro) = Self::find_bind_mount(spec, "/layers")
+                    .expect("creator-lite must mount /layers");
+                assert!(!layers_ro, "/layers must be mounted read-write");
+                let (workspace_dir, _) = Self::find_bind_mount(spec, "/workspace")
+                    .expect("creator-lite must mount /workspace");
+
+                let cache_dir = spec.env.get("CNB_CACHE_DIR").map(|dst| {
+                    let (src, ro) = Self::find_bind_mount(spec, dst)
+                        .expect("CNB_CACHE_DIR env var must have matching bind mount");
+                    assert!(ro, "CNB_CACHE_DIR must be mounted strictly read-only");
+                    src
+                });
+
+                let raw_shared_layers = cache_dir
+                    .as_ref()
+                    .and_then(|dir| fs::read_to_string(dir.join(SHARED_LAYERS_FILENAME)).ok());
+                self.state().cache_shared_layers_raw.push(raw_shared_layers);
+
+                self.simulate_detect(&layers_dir, &workspace_dir);
+                creator::restore_layers(&layers_dir, cache_dir.as_deref())?;
+                self.simulate_build(&layers_dir, &workspace_dir);
+
+                Ok(ContainerOutput {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+            Some("/cnb/lifecycle/detector") => {
+                let (layers_dir, layers_ro) =
+                    Self::find_bind_mount(spec, "/layers").expect("detector must mount /layers");
+                assert!(!layers_ro, "/layers must be mounted read-write");
+                let (workspace_dir, _) = Self::find_bind_mount(spec, "/workspace")
+                    .expect("detector must mount /workspace");
+                self.simulate_detect(&layers_dir, &workspace_dir);
+                Ok(ContainerOutput {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
+            Some("/cnb/lifecycle/builder") => {
+                let (layers_dir, layers_ro) =
+                    Self::find_bind_mount(spec, "/layers").expect("builder must mount /layers");
+                assert!(!layers_ro, "/layers must be mounted read-write");
+                let (workspace_dir, _) = Self::find_bind_mount(spec, "/workspace")
+                    .expect("builder must mount /workspace");
+                self.simulate_build(&layers_dir, &workspace_dir);
+                Ok(ContainerOutput {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            }
             Some("/cnb/lifecycle/launcher") => {
                 let exit_code = self.state().launch_exit_code;
                 Ok(ContainerOutput {
@@ -425,6 +528,18 @@ impl ContainerRuntime for FakeRuntime {
             .collect();
         Ok(matched)
     }
+
+    fn pull_image(&self, image_ref: &str) -> daypack::Result<()> {
+        let mut st = self.state();
+        st.pulled_images.push(image_ref.to_string());
+        let stored_ref = if image_ref.contains(':') {
+            image_ref.to_string()
+        } else {
+            format!("{image_ref}:latest")
+        };
+        st.existing_images.insert(stored_ref);
+        Ok(())
+    }
 }
 
 fn assert_send_sync_static<T: Send + Sync + 'static>() {}
@@ -433,7 +548,7 @@ fn assert_send_sync_static<T: Send + Sync + 'static>() {}
 // INV-1: Send + Sync & Typed Error Propagation
 // ---------------------------------------------------------------------------
 
-// Checks INV-1: Public types (including 010 creator-lite and analyzed metadata models) are Send + Sync + 'static; invalid TOML and missing buildpack dirs return typed DaypackError without panicking.
+// Checks INV-1: Public types (including 013 creator-mode, resolved-creator, and phased timings) are Send + Sync + 'static; invalid TOML and missing buildpack dirs return typed DaypackError without panicking; ContainerFailed omits trailing `: ` when stderr is empty.
 #[test]
 fn test_inv1_send_sync_and_typed_errors() {
     assert_send_sync_static::<DaypackError>();
@@ -441,7 +556,10 @@ fn test_inv1_send_sync_and_typed_errors() {
     assert_send_sync_static::<Store>();
     assert_send_sync_static::<Daypack<PodmanRuntime>>();
     assert_send_sync_static::<BuildOptions>();
+    assert_send_sync_static::<BuildPhaseTimings>();
     assert_send_sync_static::<BuildReport>();
+    assert_send_sync_static::<CreatorMode>();
+    assert_send_sync_static::<ResolvedCreator>();
     assert_send_sync_static::<LayerReport>();
     assert_send_sync_static::<PhaseTimings>();
     assert_send_sync_static::<ProjectManifest>();
@@ -458,6 +576,28 @@ fn test_inv1_send_sync_and_typed_errors() {
     assert_send_sync_static::<LayerToml>();
     assert_send_sync_static::<PlanToml>();
     assert_eq!(ShareMode::default(), ShareMode::Bind);
+    assert_eq!(CreatorMode::default(), CreatorMode::Default);
+
+    // ContainerFailed formatting must drop the dangling `: ` when stderr is empty/whitespace.
+    let empty_err = DaypackError::ContainerFailed {
+        command: "creator-lite".to_string(),
+        exit_code: Some(1),
+        stderr: "   \n".to_string(),
+    };
+    assert_eq!(
+        empty_err.to_string(),
+        "container command `creator-lite` failed with exit code 1"
+    );
+
+    let with_stderr = DaypackError::ContainerFailed {
+        command: "creator-lite".to_string(),
+        exit_code: Some(126),
+        stderr: "image not known".to_string(),
+    };
+    assert_eq!(
+        with_stderr.to_string(),
+        "container command `creator-lite` failed with exit code 126: image not known"
+    );
 
     let ws = TempDir::new("inv1-bad-toml");
     fs::write(ws.path().join("project.toml"), "[[[ not valid toml").unwrap();
@@ -507,12 +647,15 @@ fn test_inv2_cnb_config_precedence() {
         rt.clone(),
         "localhost/custom-builder:latest",
     );
+    let elf_dir = TempDir::new("inv2-elf");
+    let fake_elf = write_fake_elf(elf_dir.path(), "daypack");
     daypack
         .build(&BuildOptions {
             workspace: ws.path().to_path_buf(),
             overrides: CliBuildOverrides::default(),
             share_mode: ShareMode::Off,
             quiet: true,
+            creator_mode: CreatorMode::Binary(fake_elf),
         })
         .expect("build with builder default order");
     assert_eq!(
@@ -606,6 +749,8 @@ fn test_inv3_single_container_creator_lite_and_pure_cnb_spec() {
     let ws = TempDir::new("inv3-ws");
     let data = TempDir::new("inv3-data");
     let bp = TempDir::new("inv3-bp");
+    let elf_dir = TempDir::new("inv3-elf");
+    let fake_elf = write_fake_elf(elf_dir.path(), "daypack");
     write_fixture_buildpack(bp.path(), "hone/toy-jq", "0.1.0");
 
     let rt = FakeRuntime::new(FakeScenario::ToyJq);
@@ -621,8 +766,15 @@ fn test_inv3_single_container_creator_lite_and_pure_cnb_spec() {
             },
             share_mode: ShareMode::Bind,
             quiet: true,
+            creator_mode: CreatorMode::Binary(fake_elf.clone()),
         })
         .expect("build succeeds");
+
+    assert!(matches!(report.creator, ResolvedCreator::Binary(_)));
+    assert!(matches!(
+        report.timings.execution,
+        BuildPhaseTimings::CreatorLite(_)
+    ));
 
     let st = rt.state();
     assert_eq!(
@@ -690,6 +842,27 @@ fn test_inv3_single_container_creator_lite_and_pure_cnb_spec() {
             .expect("valid plan.toml");
     assert_eq!(plan.entries[0].name, "jq");
     assert_eq!(report.manifest.layers.len(), 1);
+
+    // On Linux hosts, CreatorMode::Default must self-mount current_exe() in 1 container.
+    #[cfg(target_os = "linux")]
+    {
+        drop(st);
+        rt.clear_run_specs();
+        let default_report = daypack
+            .build(&BuildOptions {
+                workspace: ws.path().to_path_buf(),
+                overrides: CliBuildOverrides {
+                    buildpacks: vec![bp.path().display().to_string()],
+                    ..Default::default()
+                },
+                share_mode: ShareMode::Bind,
+                quiet: true,
+                creator_mode: CreatorMode::Default,
+            })
+            .expect("Linux default creator-lite build succeeds");
+        assert!(matches!(default_report.creator, ResolvedCreator::Binary(_)));
+        assert_eq!(rt.state().run_specs.len(), 1);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -702,6 +875,8 @@ fn test_inv4_zero_erofs_immutability_and_allowlist_security() {
     let ws = TempDir::new("inv4-ws");
     let data = TempDir::new("inv4-data");
     let bp = TempDir::new("inv4-bp");
+    let elf_dir = TempDir::new("inv4-elf");
+    let fake_elf = write_fake_elf(elf_dir.path(), "daypack");
     write_fixture_buildpack(bp.path(), "hone/toy-jq", "0.1.0");
     fs::write(ws.path().join(".jq-version"), "1.7\n").unwrap();
 
@@ -716,6 +891,7 @@ fn test_inv4_zero_erofs_immutability_and_allowlist_security() {
         },
         share_mode: ShareMode::Bind,
         quiet: true,
+        creator_mode: CreatorMode::Binary(fake_elf),
     };
 
     // Build 1 (cold, empty shared/): CNB_CACHE_DIR must NOT be mounted.
@@ -872,6 +1048,8 @@ fn test_inv5_cross_project_reuse_share_modes_and_batched_image_probing() {
     let repo_b = TempDir::new("inv5-repo-b");
     let data = TempDir::new("inv5-data");
     let bp = TempDir::new("inv5-bp");
+    let elf_dir = TempDir::new("inv5-elf");
+    let fake_elf = write_fake_elf(elf_dir.path(), "daypack");
     write_fixture_buildpack(bp.path(), "hone/toy-jq", "0.1.0");
     fs::write(repo_a.path().join(".jq-version"), "1.7.1\n").unwrap();
     fs::write(repo_b.path().join(".jq-version"), "1.7.1\n").unwrap();
@@ -886,6 +1064,7 @@ fn test_inv5_cross_project_reuse_share_modes_and_batched_image_probing() {
         },
         share_mode,
         quiet: true,
+        creator_mode: CreatorMode::Binary(fake_elf.clone()),
     };
 
     // Part A: Bind mode cross-project reuse (0 existing_images calls).
@@ -1042,6 +1221,8 @@ fn test_inv6_eight_row_layer_types_and_launch_hygiene() {
     let ws = TempDir::new("inv6-ws");
     let data = TempDir::new("inv6-data");
     let bp = TempDir::new("inv6-bp");
+    let elf_dir = TempDir::new("inv6-elf");
+    let fake_elf = write_fake_elf(elf_dir.path(), "daypack");
     write_fixture_buildpack(bp.path(), "hone/multi", "0.1.0");
 
     let rt = FakeRuntime::new(FakeScenario::MultiLayerTypes);
@@ -1055,6 +1236,7 @@ fn test_inv6_eight_row_layer_types_and_launch_hygiene() {
         },
         share_mode: ShareMode::Bind,
         quiet: true,
+        creator_mode: CreatorMode::Binary(fake_elf),
     };
 
     // Build 1
@@ -1198,6 +1380,8 @@ fn test_inv7_workspace_isolation_and_non_destructive_clean() {
     let ws = TempDir::new("inv7-ws");
     let data = TempDir::new("inv7-data");
     let bp = TempDir::new("inv7-bp");
+    let elf_dir = TempDir::new("inv7-elf");
+    let fake_elf = write_fake_elf(elf_dir.path(), "daypack");
     write_fixture_buildpack(bp.path(), "hone/toy-jq", "0.1.0");
     fs::write(ws.path().join(".jq-version"), "1.7.1\n").unwrap();
     fs::write(ws.path().join("README.md"), "user code\n").unwrap();
@@ -1215,6 +1399,7 @@ fn test_inv7_workspace_isolation_and_non_destructive_clean() {
             },
             share_mode: ShareMode::Bind,
             quiet: true,
+            creator_mode: CreatorMode::Binary(fake_elf),
         })
         .expect("build succeeds");
 
@@ -1290,6 +1475,8 @@ fn test_inv8_idempotent_launch_and_readonly_inspect() {
     ));
 
     // Build once.
+    let elf_dir = TempDir::new("inv8-elf");
+    let fake_elf = write_fake_elf(elf_dir.path(), "daypack");
     let build_report = daypack
         .build(&BuildOptions {
             workspace: ws.path().to_path_buf(),
@@ -1299,6 +1486,7 @@ fn test_inv8_idempotent_launch_and_readonly_inspect() {
             },
             share_mode: ShareMode::Bind,
             quiet: true,
+            creator_mode: CreatorMode::Binary(fake_elf),
         })
         .expect("build succeeds");
 
@@ -1341,4 +1529,312 @@ fn test_inv8_idempotent_launch_and_readonly_inspect() {
         Some("/cnb/lifecycle/launcher")
     );
     assert_eq!(st.run_specs[1].stdio, ContainerStdio::Interactive);
+}
+
+// ---------------------------------------------------------------------------
+// INV-9: `--no-creator` Phased Parity & Host-Only Cache
+// ---------------------------------------------------------------------------
+
+// Checks INV-9: CreatorMode::Disabled runs 2 containers (/cnb/lifecycle/detector then /cnb/lifecycle/builder) with host-side restore_layers, mounts neither /cnb/daypack* nor CNB_CACHE_DIR into either container, records ResolvedCreator::Disabled and BuildPhaseTimings::Phased, and preserves cross-project reuse, version-bump zero-EROFS, and allowlist tamper resistance.
+#[test]
+fn test_inv9_no_creator_phased_parity_and_host_cache() {
+    let repo_a = TempDir::new("inv9-repo-a");
+    let repo_b = TempDir::new("inv9-repo-b");
+    let data = TempDir::new("inv9-data");
+    let bp = TempDir::new("inv9-bp");
+    write_fixture_buildpack(bp.path(), "hone/toy-jq", "0.1.0");
+    fs::write(repo_a.path().join(".jq-version"), "1.7\n").unwrap();
+    fs::write(repo_b.path().join(".jq-version"), "1.7\n").unwrap();
+
+    let rt = FakeRuntime::new(FakeScenario::ToyJq);
+    let daypack = Daypack::new(Store::new(data.path()), rt.clone());
+    let make_opts = |ws: &Path, share_mode: ShareMode| BuildOptions {
+        workspace: ws.to_path_buf(),
+        overrides: CliBuildOverrides {
+            buildpacks: vec![bp.path().display().to_string()],
+            ..Default::default()
+        },
+        share_mode,
+        quiet: true,
+        creator_mode: CreatorMode::Disabled,
+    };
+
+    // Cold build in Repo A.
+    let r_a = daypack
+        .build(&make_opts(repo_a.path(), ShareMode::Bind))
+        .expect("phased cold build succeeds");
+    assert_eq!(r_a.creator, ResolvedCreator::Disabled);
+    assert!(matches!(
+        r_a.timings.execution,
+        BuildPhaseTimings::Phased { .. }
+    ));
+    assert_eq!(r_a.layers.len(), 1);
+    assert_eq!(r_a.layers[0].outcome, LayerOutcome::Built);
+
+    {
+        let st = rt.state();
+        assert_eq!(
+            st.run_specs.len(),
+            2,
+            "--no-creator build must spawn exactly 2 containers (detector + builder)"
+        );
+        assert_eq!(
+            st.run_specs[0].entrypoint.as_deref(),
+            Some("/cnb/lifecycle/detector")
+        );
+        assert_eq!(
+            st.run_specs[1].entrypoint.as_deref(),
+            Some("/cnb/lifecycle/builder")
+        );
+        for spec in &st.run_specs {
+            assert!(
+                spec.args.is_empty(),
+                "detector/builder containers must not pass creator-lite args"
+            );
+            assert!(
+                !spec.env.contains_key("CNB_CACHE_DIR"),
+                "--no-creator containers must never receive CNB_CACHE_DIR env"
+            );
+            assert!(
+                !spec.mounts.iter().any(|m| {
+                    m.destination == Path::new(CONTAINER_DAYPACK_PATH)
+                        || m.destination == Path::new(CONTAINER_DAYPACK_IMAGE_DIR)
+                        || m.destination == Path::new(CONTAINER_CACHE_DIR)
+                }),
+                "--no-creator containers must never mount /cnb/daypack* or CNB_CACHE_DIR"
+            );
+        }
+    }
+
+    // Cross-project reuse in Repo B (Bind mode) with host-side restore_layers.
+    rt.clear_run_specs();
+    let r_b = daypack
+        .build(&make_opts(repo_b.path(), ShareMode::Bind))
+        .expect("phased cross-project build succeeds");
+    assert_eq!(r_b.creator, ResolvedCreator::Disabled);
+    assert_eq!(r_b.layers[0].outcome, LayerOutcome::Reused);
+    assert_eq!(r_b.layers[0].backing, r_a.layers[0].backing);
+    assert_eq!(rt.state().run_specs.len(), 2);
+
+    // Version bump in Repo A -> clean rebuild with zero EROFS.
+    fs::write(repo_a.path().join(".jq-version"), "1.7.1\n").unwrap();
+    let r_bump = daypack
+        .build(&make_opts(repo_a.path(), ShareMode::Bind))
+        .expect("phased version bump succeeds");
+    assert_eq!(r_bump.layers[0].outcome, LayerOutcome::Built);
+    assert_ne!(r_bump.layers[0].backing, r_a.layers[0].backing);
+
+    // Allowlist tamper resistance in --no-creator mode.
+    rt.set_tamper_analyzed_sha(Some("/etc/shadow".to_string()));
+    let r_tampered = daypack
+        .build(&make_opts(repo_a.path(), ShareMode::Bind))
+        .expect("tampered phased build does not panic");
+    rt.set_tamper_analyzed_sha(None);
+    assert!(
+        r_tampered.manifest.layers.is_empty(),
+        "forged analyzed.toml sha must be rejected in --no-creator mode too"
+    );
+
+    // ShareMode::Image also works end-to-end under --no-creator.
+    let r_img_a = daypack
+        .build(&make_opts(repo_a.path(), ShareMode::Image))
+        .expect("phased image build A succeeds");
+    assert_eq!(r_img_a.layers[0].outcome, LayerOutcome::Built);
+    let r_img_b = daypack
+        .build(&make_opts(repo_b.path(), ShareMode::Image))
+        .expect("phased image build B succeeds");
+    assert_eq!(r_img_b.layers[0].outcome, LayerOutcome::Built);
+    fs::write(repo_b.path().join(".jq-version"), "1.7.1\n").unwrap();
+    let r_img_b_reuse = daypack
+        .build(&make_opts(repo_b.path(), ShareMode::Image))
+        .expect("phased image reuse B succeeds");
+    assert_eq!(r_img_b_reuse.layers[0].outcome, LayerOutcome::Reused);
+    assert_eq!(r_img_b_reuse.layers[0].backing, r_img_a.layers[0].backing);
+}
+
+// ---------------------------------------------------------------------------
+// INV-10: `--creator-image` Mount Spec & Zero-Warm-Overhead Pull-on-Miss
+// ---------------------------------------------------------------------------
+
+// Checks INV-10: CreatorMode::Image mounts the OCI image RO at /cnb/daypack-bin with entrypoint /cnb/daypack-bin/daypack creator-lite; runs optimistically with 0 pull_image and 0 existing_images calls when present (in Bind/Off mode), pulls once and retries once when missing, and rejects empty image refs before spawning containers.
+#[test]
+fn test_inv10_creator_image_mount_and_pull_on_miss() {
+    let ws = TempDir::new("inv10-ws");
+    let data = TempDir::new("inv10-data");
+    let bp = TempDir::new("inv10-bp");
+    write_fixture_buildpack(bp.path(), "hone/toy-jq", "0.1.0");
+
+    let rt = FakeRuntime::new(FakeScenario::ToyJq);
+    let daypack = Daypack::new(Store::new(data.path()), rt.clone());
+    let creator_ref = "ghcr.io/hone/daypack-creator:v0.1.0";
+
+    // Empty / whitespace image ref fails fast with 0 container runs.
+    let empty_err = daypack
+        .build(&BuildOptions {
+            workspace: ws.path().to_path_buf(),
+            overrides: CliBuildOverrides {
+                buildpacks: vec![bp.path().display().to_string()],
+                ..Default::default()
+            },
+            share_mode: ShareMode::Bind,
+            quiet: true,
+            creator_mode: CreatorMode::Image("   ".to_string()),
+        })
+        .unwrap_err();
+    assert!(
+        matches!(empty_err, DaypackError::InvalidConfig(_)),
+        "expected InvalidConfig for empty creator image, got {empty_err:?}"
+    );
+    assert!(rt.state().run_specs.is_empty());
+
+    let opts = BuildOptions {
+        workspace: ws.path().to_path_buf(),
+        overrides: CliBuildOverrides {
+            buildpacks: vec![bp.path().display().to_string()],
+            ..Default::default()
+        },
+        share_mode: ShareMode::Bind,
+        quiet: true,
+        creator_mode: CreatorMode::Image(creator_ref.to_string()),
+    };
+
+    // Cold build: creator image not in local storage -> optimistic attempt (exit 126) -> inspect -> 1 pull -> retry succeeds.
+    let r1 = daypack
+        .build(&opts)
+        .expect("creator-image cold build pulls and succeeds");
+    assert_eq!(r1.creator, ResolvedCreator::Image(creator_ref.to_string()));
+    assert!(matches!(
+        r1.timings.execution,
+        BuildPhaseTimings::CreatorLite(_)
+    ));
+    assert_eq!(r1.layers[0].outcome, LayerOutcome::Built);
+
+    {
+        let st = rt.state();
+        assert_eq!(
+            st.pulled_images,
+            vec![creator_ref.to_string()],
+            "missing creator image must trigger exactly 1 pull_image call"
+        );
+        assert_eq!(
+            st.run_specs.len(),
+            2,
+            "cold pull-on-miss runs optimistic attempt + 1 retry"
+        );
+        let spec = &st.run_specs[1];
+        assert_eq!(
+            spec.entrypoint.as_deref(),
+            Some(CONTAINER_DAYPACK_IMAGE_ENTRYPOINT)
+        );
+        assert_eq!(spec.args, vec!["creator-lite".to_string()]);
+        assert!(
+            spec.mounts.iter().any(|m| {
+                m.destination == Path::new(CONTAINER_DAYPACK_IMAGE_DIR)
+                    && m.read_only
+                    && m.kind
+                        == MountKind::Image {
+                            reference: creator_ref.to_string(),
+                        }
+            }),
+            "creator-image must mount OCI image RO at /cnb/daypack-bin"
+        );
+    }
+
+    // Warm build now that creator image is cached locally: 0 pull_image, 0 existing_images, 1 container run.
+    rt.clear_run_specs();
+    rt.clear_existing_images_calls();
+    rt.clear_pulled_images();
+    let r2 = daypack
+        .build(&opts)
+        .expect("creator-image warm build succeeds");
+    assert_eq!(r2.layers[0].outcome, LayerOutcome::Reused);
+    {
+        let st = rt.state();
+        assert!(
+            st.pulled_images.is_empty(),
+            "warm creator-image build must not call pull_image"
+        );
+        assert!(
+            st.existing_images_calls.is_empty(),
+            "warm creator-image build in Bind mode must not call existing_images (0 ms overhead)"
+        );
+        assert_eq!(
+            st.run_specs.len(),
+            1,
+            "warm creator-image build must spawn exactly 1 container"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// INV-11: ELF Pre-Flight Validation & Strict Non-Linux Default Resolution
+// ---------------------------------------------------------------------------
+
+// Checks INV-11: CreatorMode::Binary rejects missing files, directories, and non-ELF files (e.g. Mach-O or text scripts) with InvalidConfig before spawning any container; non-Linux dev builds with CreatorMode::Default fail fast with InvalidConfig and 0 container spawns.
+#[test]
+fn test_inv11_elf_preflight_and_strict_non_linux_default() {
+    let ws = TempDir::new("inv11-ws");
+    let data = TempDir::new("inv11-data");
+    let bp = TempDir::new("inv11-bp");
+    let bins = TempDir::new("inv11-bins");
+    write_fixture_buildpack(bp.path(), "hone/toy-jq", "0.1.0");
+
+    let macho_bin = bins.path().join("daypack-macos");
+    fs::write(&macho_bin, b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01").unwrap();
+    let script_bin = bins.path().join("daypack.sh");
+    fs::write(&script_bin, b"#!/bin/sh\necho hi\n").unwrap();
+    let missing_bin = bins.path().join("does-not-exist");
+
+    let rt = FakeRuntime::new(FakeScenario::ToyJq);
+    let daypack = Daypack::new(Store::new(data.path()), rt.clone());
+
+    for bad_path in [
+        macho_bin,
+        script_bin,
+        missing_bin,
+        bins.path().to_path_buf(),
+    ] {
+        let err = daypack
+            .build(&BuildOptions {
+                workspace: ws.path().to_path_buf(),
+                overrides: CliBuildOverrides {
+                    buildpacks: vec![bp.path().display().to_string()],
+                    ..Default::default()
+                },
+                share_mode: ShareMode::Bind,
+                quiet: true,
+                creator_mode: CreatorMode::Binary(bad_path.clone()),
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, DaypackError::InvalidConfig(_)),
+            "expected InvalidConfig for bad creator binary {bad_path:?}, got {err:?}"
+        );
+    }
+
+    assert!(
+        rt.state().run_specs.is_empty(),
+        "ELF pre-flight failures must spawn 0 containers"
+    );
+
+    #[cfg(not(target_os = "linux"))]
+    if daypack::default_creator_image().is_none() {
+        let err = daypack
+            .build(&BuildOptions {
+                workspace: ws.path().to_path_buf(),
+                overrides: CliBuildOverrides {
+                    buildpacks: vec![bp.path().display().to_string()],
+                    ..Default::default()
+                },
+                share_mode: ShareMode::Bind,
+                quiet: true,
+                creator_mode: CreatorMode::Default,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, DaypackError::InvalidConfig(_)),
+            "non-Linux dev default must fail fast with InvalidConfig, got {err:?}"
+        );
+        assert!(rt.state().run_specs.is_empty());
+    }
 }

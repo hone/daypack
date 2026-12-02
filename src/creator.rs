@@ -15,6 +15,12 @@ use crate::fsutil;
 /// Default path where `daypack` mounts itself read-only inside the build container.
 pub const CONTAINER_DAYPACK_PATH: &str = "/cnb/daypack";
 
+/// Default mount directory where `daypack` mounts a `--creator-image` OCI image read-only.
+pub const CONTAINER_DAYPACK_IMAGE_DIR: &str = "/cnb/daypack-bin";
+
+/// Entrypoint path executed inside a mounted `--creator-image` OCI image.
+pub const CONTAINER_DAYPACK_IMAGE_ENTRYPOINT: &str = "/cnb/daypack-bin/daypack";
+
 /// Default path where `daypack` mounts the optional read-only `CNB_CACHE_DIR` inside the build container.
 pub const CONTAINER_CACHE_DIR: &str = "/cnb/daypack-cache";
 

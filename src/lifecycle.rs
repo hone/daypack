@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -11,8 +11,8 @@ use crate::cnb::{
     LaunchBuildpackMetadata, LaunchMetadataToml, LayerToml, TargetData,
 };
 use crate::creator::{
-    CONTAINER_CACHE_DIR, CONTAINER_DAYPACK_PATH, SHARED_LAYERS_FILENAME, SharedLayerEntry,
-    SharedLayersToml,
+    self, CONTAINER_CACHE_DIR, CONTAINER_DAYPACK_IMAGE_DIR, CONTAINER_DAYPACK_IMAGE_ENTRYPOINT,
+    CONTAINER_DAYPACK_PATH, SHARED_LAYERS_FILENAME, SharedLayerEntry, SharedLayersToml,
 };
 use crate::error::{DaypackError, Result};
 use crate::fsutil;
@@ -23,6 +23,35 @@ use crate::store::{
 
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Execution mode controlling whether `daypack build` runs `detect → restore → build`
+/// in a single `creator-lite` container or in separate `detector` and `builder` containers
+/// with host-side restore.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum CreatorMode {
+    /// Default creator-lite execution: self-mounted `current_exe()` on Linux, or the
+    /// compile-time `DAYPACK_DEFAULT_CREATOR_IMAGE` on non-Linux release builds (errors
+    /// fast on non-Linux dev builds with no default image).
+    #[default]
+    Default,
+    /// Single-container `creator-lite` mounting an explicit Linux ELF binary read-only at `/cnb/daypack`.
+    Binary(PathBuf),
+    /// Single-container `creator-lite` mounting an OCI image read-only at `/cnb/daypack-bin`.
+    Image(String),
+    /// Non-creator phased execution (`detector` container → host `restore_layers` → `builder` container).
+    Disabled,
+}
+
+/// Concrete creator execution strategy resolved and executed by [`Daypack::build`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResolvedCreator {
+    /// Single-container `creator-lite` using a host Linux ELF binary bind-mounted RO at `/cnb/daypack`.
+    Binary(PathBuf),
+    /// Single-container `creator-lite` using an OCI image mounted RO at `/cnb/daypack-bin`.
+    Image(String),
+    /// Non-creator phased execution (`detector` → host `restore_layers` → `builder`).
+    Disabled,
+}
+
 /// Options passed to [`Daypack::build`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildOptions {
@@ -32,8 +61,10 @@ pub struct BuildOptions {
     pub overrides: CliBuildOverrides,
     /// Layer sharing strategy (`off`, `bind`, or `image`).
     pub share_mode: ShareMode,
-    /// When `true`, capture `creator-lite` stdout/stderr silently instead of streaming live.
+    /// When `true`, capture build container stdout/stderr silently instead of streaming live.
     pub quiet: bool,
+    /// Creator execution strategy (`Default`, `Binary`, `Image`, or `Disabled`).
+    pub creator_mode: CreatorMode,
 }
 
 /// Outcome for a single active launch layer during `daypack build`.
@@ -58,13 +89,35 @@ pub struct LayerReport {
     pub backing: LayerBacking,
 }
 
+/// Wall-clock breakdown of the middle build execution phases (`detect → restore → build`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildPhaseTimings {
+    /// Single-container `creator-lite` duration (`detect` → `restore` → `build`).
+    CreatorLite(Duration),
+    /// Phased non-creator durations (`detector` container, host `restore`, `builder` container).
+    Phased {
+        /// Phase 2 (`detector` container) duration.
+        detect: Duration,
+        /// Phase 3 (host `restore_layers`) duration.
+        restore: Duration,
+        /// Phase 4 (`builder` container) duration.
+        build: Duration,
+    },
+}
+
+impl Default for BuildPhaseTimings {
+    fn default() -> Self {
+        Self::CreatorLite(Duration::ZERO)
+    }
+}
+
 /// Wall-clock duration breakdown across `daypack build` phases.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PhaseTimings {
     /// Phase 1 (`analyze`) host duration (config, `analyzed.toml`, optional batched `existing_images` & RO cache staging).
     pub analyze: Duration,
-    /// Single-container `creator-lite` duration (`detect` → `restore` → `build`).
-    pub creator_lite: Duration,
+    /// Middle execution phase timings (`creator-lite` or phased `detect` / `restore` / `build`).
+    pub execution: BuildPhaseTimings,
     /// Phase 5 (`export`) host (+ optional `podman build`) duration.
     pub export: Duration,
     /// Total end-to-end `daypack build` duration.
@@ -76,12 +129,22 @@ pub struct PhaseTimings {
 pub struct BuildReport {
     /// Resolved project state directory (`projects/<hash>/`).
     pub project_dir: PathBuf,
+    /// Concrete creator strategy resolved for this build.
+    pub creator: ResolvedCreator,
     /// Resulting `manifest.toml` written by `export`.
     pub manifest: ProjectManifest,
     /// Per-layer reuse/build outcomes.
     pub layers: Vec<LayerReport>,
     /// Phase-by-phase timing breakdown.
     pub timings: PhaseTimings,
+}
+
+/// Returns the compile-time default creator OCI image baked into non-Linux release builds
+/// via `DAYPACK_DEFAULT_CREATOR_IMAGE`, if set and non-empty.
+pub fn default_creator_image() -> Option<&'static str> {
+    option_env!("DAYPACK_DEFAULT_CREATOR_IMAGE")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 /// Structured read-only summary returned by [`Daypack::inspect`].
@@ -129,10 +192,9 @@ struct PriorLayerInfo {
     sbom_dir: Option<PathBuf>,
 }
 
-/// Bundled mount and runtime inputs for constructing a single-container `creator-lite` spec.
-struct CreatorContainerInputs<'a> {
+/// Bundled mount and runtime inputs for constructing build-phase container specs.
+struct BuildContainerInputs<'a> {
     image: &'a str,
-    creator_bin: &'a Path,
     workspace: &'a Path,
     layers_dir: &'a Path,
     platform_dir: &'a Path,
@@ -192,7 +254,7 @@ impl<R: ContainerRuntime> Daypack<R> {
             project_desc.as_ref(),
             &self.default_builder,
         )?;
-        let creator_bin = resolve_creator_binary()?;
+        let creator = resolve_creator_mode(&opts.creator_mode)?;
 
         let phase_stdio = if opts.quiet {
             ContainerStdio::Capture
@@ -214,20 +276,52 @@ impl<R: ContainerRuntime> Daypack<R> {
         let platform_dir = create_temp_platform_dir(&resolved.env)?;
         timings.analyze = t.elapsed();
 
-        // Phases 2–4: single-container `creator-lite` (`detector` -> `restore` -> `builder`).
-        let t = Instant::now();
-        let creator_spec = build_creator_lite_spec(&CreatorContainerInputs {
+        let container_inputs = BuildContainerInputs {
             image: &resolved.image,
-            creator_bin: &creator_bin,
             workspace: &workspace,
             layers_dir: &project.layers_dir,
             platform_dir: platform_dir.path(),
             cache_dir: analyze_out.cache_dir.as_ref().map(TempDirGuard::path),
             buildpacks: resolved.buildpacks.as_deref(),
             stdio: phase_stdio,
-        });
-        run_creator_lite_container(&self.runtime, &creator_spec)?;
-        timings.creator_lite = t.elapsed();
+        };
+
+        // Phases 2–4: either single-container `creator-lite` or phased `detector` → host `restore` → `builder`.
+        timings.execution = match &creator {
+            ResolvedCreator::Binary(_) | ResolvedCreator::Image(_) => {
+                let t = Instant::now();
+                let spec = build_creator_lite_spec(&container_inputs, &creator);
+                let creator_image = match &creator {
+                    ResolvedCreator::Image(image_ref) => Some(image_ref.as_str()),
+                    _ => None,
+                };
+                run_creator_lite_container(&self.runtime, &spec, creator_image, opts.quiet)?;
+                BuildPhaseTimings::CreatorLite(t.elapsed())
+            }
+            ResolvedCreator::Disabled => {
+                let t_detect = Instant::now();
+                let detect_spec =
+                    build_lifecycle_phase_spec(&container_inputs, "/cnb/lifecycle/detector");
+                run_phase_container(&self.runtime, "detector", &detect_spec)?;
+                let detect = t_detect.elapsed();
+
+                let t_restore = Instant::now();
+                creator::restore_layers(&project.layers_dir, container_inputs.cache_dir)?;
+                let restore = t_restore.elapsed();
+
+                let t_build = Instant::now();
+                let build_spec =
+                    build_lifecycle_phase_spec(&container_inputs, "/cnb/lifecycle/builder");
+                run_phase_container(&self.runtime, "builder", &build_spec)?;
+                let build = t_build.elapsed();
+
+                BuildPhaseTimings::Phased {
+                    detect,
+                    restore,
+                    build,
+                }
+            }
+        };
 
         // Phase 5: export (host-side allowlist resolution + local/shared export).
         let t = Instant::now();
@@ -247,6 +341,7 @@ impl<R: ContainerRuntime> Daypack<R> {
 
         Ok(BuildReport {
             project_dir: project.root,
+            creator,
             manifest,
             layers,
             timings,
@@ -969,33 +1064,81 @@ fn resolve_restored_from_analyzed(
     Ok(restored)
 }
 
-fn resolve_creator_binary() -> Result<PathBuf> {
-    let env_val = std::env::var_os("DAYPACK_CREATOR_BIN");
-    resolve_creator_binary_from(env_val.as_deref())
+fn resolve_creator_mode(mode: &CreatorMode) -> Result<ResolvedCreator> {
+    resolve_creator_mode_for_os(
+        mode,
+        cfg!(target_os = "linux"),
+        default_creator_image(),
+        || std::env::current_exe().map_err(fsutil::io_err("current_exe")),
+    )
 }
 
-fn resolve_creator_binary_from(override_val: Option<&OsStr>) -> Result<PathBuf> {
-    if let Some(raw) = override_val
-        && !raw.is_empty()
-    {
-        let path = PathBuf::from(raw);
-        let canonical = fs::canonicalize(&path).map_err(|_| {
-            DaypackError::InvalidConfig(format!(
-                "DAYPACK_CREATOR_BIN `{}` does not exist",
-                path.display()
-            ))
-        })?;
-        if !canonical.is_file() {
-            return Err(DaypackError::InvalidConfig(format!(
-                "DAYPACK_CREATOR_BIN `{}` is not a file",
-                canonical.display()
-            )));
+fn resolve_creator_mode_for_os(
+    mode: &CreatorMode,
+    is_linux_host: bool,
+    default_image: Option<&str>,
+    current_exe: impl FnOnce() -> Result<PathBuf>,
+) -> Result<ResolvedCreator> {
+    match mode {
+        CreatorMode::Disabled => Ok(ResolvedCreator::Disabled),
+        CreatorMode::Binary(path) => Ok(ResolvedCreator::Binary(validate_creator_binary(
+            path,
+            "--creator-bin / DAYPACK_CREATOR_BIN",
+        )?)),
+        CreatorMode::Image(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(DaypackError::InvalidConfig(
+                    "--creator-image / DAYPACK_CREATOR_IMAGE must not be empty".to_string(),
+                ));
+            }
+            Ok(ResolvedCreator::Image(trimmed.to_string()))
         }
-        return Ok(canonical);
+        CreatorMode::Default => {
+            if is_linux_host {
+                let exe = current_exe()?;
+                Ok(ResolvedCreator::Binary(validate_creator_binary(
+                    &exe,
+                    "host daypack executable",
+                )?))
+            } else if let Some(image_ref) = default_image {
+                Ok(ResolvedCreator::Image(image_ref.to_string()))
+            } else {
+                Err(DaypackError::InvalidConfig(
+                    "cannot run creator-lite with a non-Linux host binary and no default creator image; pass --no-creator, --creator-image <ref>, or --creator-bin <linux-elf>"
+                        .to_string(),
+                ))
+            }
+        }
     }
+}
 
-    let current = std::env::current_exe().map_err(fsutil::io_err("current_exe"))?;
-    fs::canonicalize(&current).map_err(fsutil::io_err(&current))
+fn validate_creator_binary(path: &Path, label: &str) -> Result<PathBuf> {
+    let canonical = fs::canonicalize(path).map_err(|_| {
+        DaypackError::InvalidConfig(format!("{label} `{}` does not exist", path.display()))
+    })?;
+    if !canonical.is_file() {
+        return Err(DaypackError::InvalidConfig(format!(
+            "{label} `{}` is not a file",
+            canonical.display()
+        )));
+    }
+    let mut magic = [0u8; 4];
+    let mut file = File::open(&canonical).map_err(fsutil::io_err(&canonical))?;
+    match file.read_exact(&mut magic) {
+        Ok(()) if magic == *b"\x7fELF" => Ok(canonical),
+        Ok(()) => Err(DaypackError::InvalidConfig(format!(
+            "{label} `{}` is not a Linux ELF binary (expected \\x7fELF header); pass --no-creator, --creator-image <ref>, or a Linux ELF via --creator-bin",
+            canonical.display()
+        ))),
+        Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => {
+            Err(DaypackError::InvalidConfig(format!(
+                "{label} `{}` is not a Linux ELF binary (expected \\x7fELF header); pass --no-creator, --creator-image <ref>, or a Linux ELF via --creator-bin",
+                canonical.display()
+            )))
+        }
+        Err(err) => Err(fsutil::io_err(&canonical)(err)),
+    }
 }
 
 fn persist_project_layer_metadata(
@@ -1038,7 +1181,9 @@ fn write_or_clear_order_toml(
     Ok(())
 }
 
-fn build_creator_lite_spec(inputs: &CreatorContainerInputs<'_>) -> ContainerSpec {
+fn common_build_env_and_mounts(
+    inputs: &BuildContainerInputs<'_>,
+) -> (BTreeMap<String, String>, Vec<MountSpec>) {
     let mut env = BTreeMap::new();
     env.insert(
         "CNB_PLATFORM_API".to_string(),
@@ -1071,25 +1216,7 @@ fn build_creator_lite_spec(inputs: &CreatorContainerInputs<'_>) -> ContainerSpec
             destination: PathBuf::from("/platform"),
             read_only: true,
         },
-        MountSpec {
-            kind: MountKind::Bind {
-                source: inputs.creator_bin.to_path_buf(),
-            },
-            destination: PathBuf::from(CONTAINER_DAYPACK_PATH),
-            read_only: true,
-        },
     ];
-
-    if let Some(cache_src) = inputs.cache_dir {
-        env.insert("CNB_CACHE_DIR".to_string(), CONTAINER_CACHE_DIR.to_string());
-        mounts.push(MountSpec {
-            kind: MountKind::Bind {
-                source: cache_src.to_path_buf(),
-            },
-            destination: PathBuf::from(CONTAINER_CACHE_DIR),
-            read_only: true,
-        });
-    }
 
     if let Some(bps) = inputs.buildpacks {
         for bp in bps {
@@ -1111,9 +1238,55 @@ fn build_creator_lite_spec(inputs: &CreatorContainerInputs<'_>) -> ContainerSpec
         }
     }
 
+    (env, mounts)
+}
+
+fn build_creator_lite_spec(
+    inputs: &BuildContainerInputs<'_>,
+    creator: &ResolvedCreator,
+) -> ContainerSpec {
+    let (mut env, mut mounts) = common_build_env_and_mounts(inputs);
+
+    let entrypoint = match creator {
+        ResolvedCreator::Binary(path) => {
+            mounts.push(MountSpec {
+                kind: MountKind::Bind {
+                    source: path.clone(),
+                },
+                destination: PathBuf::from(CONTAINER_DAYPACK_PATH),
+                read_only: true,
+            });
+            CONTAINER_DAYPACK_PATH.to_string()
+        }
+        ResolvedCreator::Image(reference) => {
+            mounts.push(MountSpec {
+                kind: MountKind::Image {
+                    reference: reference.clone(),
+                },
+                destination: PathBuf::from(CONTAINER_DAYPACK_IMAGE_DIR),
+                read_only: true,
+            });
+            CONTAINER_DAYPACK_IMAGE_ENTRYPOINT.to_string()
+        }
+        ResolvedCreator::Disabled => {
+            unreachable!("build_creator_lite_spec is only called for Binary or Image creator modes")
+        }
+    };
+
+    if let Some(cache_src) = inputs.cache_dir {
+        env.insert("CNB_CACHE_DIR".to_string(), CONTAINER_CACHE_DIR.to_string());
+        mounts.push(MountSpec {
+            kind: MountKind::Bind {
+                source: cache_src.to_path_buf(),
+            },
+            destination: PathBuf::from(CONTAINER_CACHE_DIR),
+            read_only: true,
+        });
+    }
+
     ContainerSpec {
         image: inputs.image.to_string(),
-        entrypoint: Some(CONTAINER_DAYPACK_PATH.to_string()),
+        entrypoint: Some(entrypoint),
         args: vec!["creator-lite".to_string()],
         env,
         workdir: Some(PathBuf::from("/workspace")),
@@ -1122,26 +1295,91 @@ fn build_creator_lite_spec(inputs: &CreatorContainerInputs<'_>) -> ContainerSpec
     }
 }
 
+fn build_lifecycle_phase_spec(
+    inputs: &BuildContainerInputs<'_>,
+    entrypoint: &str,
+) -> ContainerSpec {
+    let (env, mounts) = common_build_env_and_mounts(inputs);
+    ContainerSpec {
+        image: inputs.image.to_string(),
+        entrypoint: Some(entrypoint.to_string()),
+        args: Vec::new(),
+        env,
+        workdir: Some(PathBuf::from("/workspace")),
+        mounts,
+        stdio: inputs.stdio,
+    }
+}
+
+fn combined_container_output(out: runtime::ContainerOutput) -> String {
+    if out.stderr.trim().is_empty() && !out.stdout.trim().is_empty() {
+        out.stdout
+    } else {
+        out.stderr
+    }
+}
+
 fn run_creator_lite_container<R: ContainerRuntime>(
     runtime: &R,
     spec: &ContainerSpec,
+    creator_image: Option<&str>,
+    quiet: bool,
 ) -> Result<()> {
-    let out = runtime.run(spec)?;
-    if out.exit_code != 0 {
-        let mut combined = out.stderr;
-        if combined.trim().is_empty() && !out.stdout.trim().is_empty() {
-            combined = out.stdout;
+    run_creator_lite_container_with_notice(runtime, spec, creator_image, quiet, |msg| {
+        eprintln!("{msg}");
+    })
+}
+
+fn run_creator_lite_container_with_notice<R: ContainerRuntime>(
+    runtime: &R,
+    spec: &ContainerSpec,
+    creator_image: Option<&str>,
+    quiet: bool,
+    mut emit_notice: impl FnMut(&str),
+) -> Result<()> {
+    let mut out = runtime.run(spec)?;
+    if out.exit_code != 0
+        && let Some(image_ref) = creator_image
+        && let Ok(existing) = runtime.existing_images(&[image_ref.to_string()])
+        && !existing.contains(runtime::normalize_image_ref(image_ref))
+    {
+        if !quiet {
+            emit_notice(&format!("pulling creator image {image_ref}..."));
         }
+        runtime.pull_image(image_ref)?;
+        out = runtime.run(spec)?;
+    }
+
+    if out.exit_code != 0 {
+        let exit_code = out.exit_code;
+        let mut combined = combined_container_output(out);
         if combined.contains("GLIBC_") || combined.contains("ld-linux") {
             let musl_target = format!("{}-unknown-linux-musl", std::env::consts::ARCH);
             combined.push_str(&format!(
-                "\nhint: the host `daypack` binary appears dynamically linked against a newer glibc than the builder image; build a static musl binary (`cargo build --release --target {musl_target}`) or set DAYPACK_CREATOR_BIN"
+                "\nhint: the host `daypack` binary appears dynamically linked against a newer glibc than the builder image; build a static musl binary (`cargo build --release --target {musl_target}`), pass `--no-creator`, or set `--creator-bin`"
             ));
         }
         return Err(DaypackError::ContainerFailed {
             command: "creator-lite".to_string(),
-            exit_code: Some(out.exit_code),
+            exit_code: Some(exit_code),
             stderr: combined,
+        });
+    }
+    Ok(())
+}
+
+fn run_phase_container<R: ContainerRuntime>(
+    runtime: &R,
+    phase_name: &str,
+    spec: &ContainerSpec,
+) -> Result<()> {
+    let out = runtime.run(spec)?;
+    if out.exit_code != 0 {
+        let exit_code = out.exit_code;
+        return Err(DaypackError::ContainerFailed {
+            command: phase_name.to_string(),
+            exit_code: Some(exit_code),
+            stderr: combined_container_output(out),
         });
     }
     Ok(())
@@ -1231,6 +1469,9 @@ mod tests {
         }
         fn existing_images(&self, _image_refs: &[String]) -> Result<BTreeSet<String>> {
             Ok(BTreeSet::new())
+        }
+        fn pull_image(&self, _image_ref: &str) -> Result<()> {
+            unreachable!()
         }
     }
 
@@ -1459,19 +1700,231 @@ mod tests {
     }
 
     #[test]
-    fn resolve_creator_binary_rejects_missing_and_directory_overrides() {
-        let dir = TestTempDir::new("creator-bin-override");
+    fn resolve_creator_mode_validates_elf_and_os_defaults() {
+        let dir = TestTempDir::new("creator-mode-resolution");
 
         let missing = dir.path().join("does-not-exist");
-        let err = resolve_creator_binary_from(Some(missing.as_os_str())).unwrap_err();
-        assert!(matches!(err, DaypackError::InvalidConfig(_)));
+        let macho = dir.path().join("daypack-macho");
+        fs::write(&macho, b"\xcf\xfa\xed\xfe\x00\x00\x00\x00").unwrap();
+        let short_file = dir.path().join("short");
+        fs::write(&short_file, b"elf").unwrap();
+        let valid_elf = dir.path().join("daypack-elf");
+        fs::write(&valid_elf, b"\x7fELF\x02\x01\x01\x00").unwrap();
+        let canonical_elf = fs::canonicalize(&valid_elf).unwrap();
 
-        let err_dir = resolve_creator_binary_from(Some(dir.path().as_os_str())).unwrap_err();
-        assert!(matches!(err_dir, DaypackError::InvalidConfig(_)));
+        // Explicit Binary validation rejects missing, directory, Mach-O, and short/non-ELF files.
+        for bad in [&missing, dir.path(), &macho, &short_file] {
+            let err = resolve_creator_mode_for_os(
+                &CreatorMode::Binary(bad.to_path_buf()),
+                true,
+                None,
+                || unreachable!(),
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, DaypackError::InvalidConfig(_)),
+                "expected InvalidConfig for {bad:?}, got {err:?}"
+            );
+        }
 
-        let fake_bin = dir.path().join("daypack");
-        fs::write(&fake_bin, b"elf").unwrap();
-        let resolved = resolve_creator_binary_from(Some(fake_bin.as_os_str())).unwrap();
-        assert_eq!(resolved, fs::canonicalize(&fake_bin).unwrap());
+        // Valid ELF succeeds on both Linux and non-Linux hosts.
+        for is_linux in [true, false] {
+            let resolved = resolve_creator_mode_for_os(
+                &CreatorMode::Binary(valid_elf.clone()),
+                is_linux,
+                None,
+                || unreachable!(),
+            )
+            .unwrap();
+            assert_eq!(resolved, ResolvedCreator::Binary(canonical_elf.clone()));
+        }
+
+        // Linux Default uses current_exe (must be ELF).
+        let linux_default =
+            resolve_creator_mode_for_os(
+                &CreatorMode::Default,
+                true,
+                None,
+                || Ok(valid_elf.clone()),
+            )
+            .unwrap();
+        assert_eq!(linux_default, ResolvedCreator::Binary(canonical_elf));
+
+        // Non-Linux Default with no compiled-in image fails fast (strict dev behavior).
+        let non_linux_dev =
+            resolve_creator_mode_for_os(&CreatorMode::Default, false, None, || unreachable!())
+                .unwrap_err();
+        assert!(matches!(non_linux_dev, DaypackError::InvalidConfig(_)));
+
+        // Non-Linux Default with compiled-in release image resolves to ResolvedCreator::Image.
+        let non_linux_rel = resolve_creator_mode_for_os(
+            &CreatorMode::Default,
+            false,
+            Some("ghcr.io/hone/daypack-creator:v0.1.0"),
+            || unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(
+            non_linux_rel,
+            ResolvedCreator::Image("ghcr.io/hone/daypack-creator:v0.1.0".to_string())
+        );
+
+        // Explicit Image trims whitespace and rejects empty refs.
+        let img = resolve_creator_mode_for_os(
+            &CreatorMode::Image("  ghcr.io/hone/daypack-creator:v0.2.0  ".to_string()),
+            false,
+            None,
+            || unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(
+            img,
+            ResolvedCreator::Image("ghcr.io/hone/daypack-creator:v0.2.0".to_string())
+        );
+        let empty_img = resolve_creator_mode_for_os(
+            &CreatorMode::Image("   ".to_string()),
+            true,
+            None,
+            || unreachable!(),
+        )
+        .unwrap_err();
+        assert!(matches!(empty_img, DaypackError::InvalidConfig(_)));
+
+        // Disabled resolves directly on any OS without touching current_exe.
+        assert_eq!(
+            resolve_creator_mode_for_os(&CreatorMode::Disabled, false, None, || unreachable!())
+                .unwrap(),
+            ResolvedCreator::Disabled
+        );
+    }
+
+    #[test]
+    fn pull_on_miss_checks_existing_images_once_respects_quiet_and_preserves_original_error() {
+        use std::sync::Mutex;
+
+        struct StubRuntime {
+            run_results: Mutex<Vec<runtime::ContainerOutput>>,
+            inspect_error: bool,
+            inspect_calls: Mutex<Vec<Vec<String>>>,
+            pull_calls: Mutex<Vec<String>>,
+        }
+
+        impl ContainerRuntime for StubRuntime {
+            fn run(&self, _spec: &ContainerSpec) -> Result<runtime::ContainerOutput> {
+                Ok(self.run_results.lock().unwrap().remove(0))
+            }
+            fn build_layer_image(&self, _layer_dir: &Path, _image_ref: &str) -> Result<()> {
+                unreachable!()
+            }
+            fn existing_images(&self, image_refs: &[String]) -> Result<BTreeSet<String>> {
+                self.inspect_calls.lock().unwrap().push(image_refs.to_vec());
+                if self.inspect_error {
+                    return Err(DaypackError::ContainerFailed {
+                        command: "podman image inspect".to_string(),
+                        exit_code: Some(125),
+                        stderr: "daemon unreachable".to_string(),
+                    });
+                }
+                Ok(BTreeSet::new())
+            }
+            fn pull_image(&self, image_ref: &str) -> Result<()> {
+                self.pull_calls.lock().unwrap().push(image_ref.to_string());
+                Ok(())
+            }
+        }
+
+        let spec = ContainerSpec {
+            image: "localhost/daypack-base:fedora44".to_string(),
+            entrypoint: Some(CONTAINER_DAYPACK_IMAGE_ENTRYPOINT.to_string()),
+            args: vec!["creator-lite".to_string()],
+            env: BTreeMap::new(),
+            workdir: None,
+            mounts: Vec::new(),
+            stdio: ContainerStdio::Capture,
+        };
+        let image_ref = "ghcr.io/hone/daypack-creator:v0.1.0";
+
+        // Case 1: verbose cold miss emits exact RFC pull notice and calls existing_images once.
+        let rt_verbose = StubRuntime {
+            run_results: Mutex::new(vec![
+                runtime::ContainerOutput {
+                    exit_code: 126,
+                    stdout: String::new(),
+                    stderr: "image not known".to_string(),
+                },
+                runtime::ContainerOutput {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                },
+            ]),
+            inspect_error: false,
+            inspect_calls: Mutex::new(Vec::new()),
+            pull_calls: Mutex::new(Vec::new()),
+        };
+        let mut notices = Vec::new();
+        run_creator_lite_container_with_notice(&rt_verbose, &spec, Some(image_ref), false, |msg| {
+            notices.push(msg.to_string())
+        })
+        .unwrap();
+        assert_eq!(rt_verbose.inspect_calls.lock().unwrap().len(), 1);
+        assert_eq!(
+            rt_verbose.pull_calls.lock().unwrap().as_slice(),
+            [image_ref]
+        );
+        assert_eq!(
+            notices,
+            vec![format!("pulling creator image {image_ref}...")]
+        );
+
+        // Case 2: quiet cold miss suppresses the pull notice.
+        let rt_quiet = StubRuntime {
+            run_results: Mutex::new(vec![
+                runtime::ContainerOutput {
+                    exit_code: 126,
+                    stdout: String::new(),
+                    stderr: "image not known".to_string(),
+                },
+                runtime::ContainerOutput {
+                    exit_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                },
+            ]),
+            inspect_error: false,
+            inspect_calls: Mutex::new(Vec::new()),
+            pull_calls: Mutex::new(Vec::new()),
+        };
+        let mut quiet_notices = Vec::new();
+        run_creator_lite_container_with_notice(&rt_quiet, &spec, Some(image_ref), true, |msg| {
+            quiet_notices.push(msg.to_string())
+        })
+        .unwrap();
+        assert_eq!(rt_quiet.inspect_calls.lock().unwrap().len(), 1);
+        assert!(quiet_notices.is_empty());
+
+        // Case 3: if existing_images itself errors, original creator-lite failure is preserved.
+        let rt_inspect_fail = StubRuntime {
+            run_results: Mutex::new(vec![runtime::ContainerOutput {
+                exit_code: 100,
+                stdout: String::new(),
+                stderr: "detector failed".to_string(),
+            }]),
+            inspect_error: true,
+            inspect_calls: Mutex::new(Vec::new()),
+            pull_calls: Mutex::new(Vec::new()),
+        };
+        let err = run_creator_lite_container_with_notice(
+            &rt_inspect_fail,
+            &spec,
+            Some(image_ref),
+            true,
+            |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "container command `creator-lite` failed with exit code 100: detector failed"
+        );
     }
 }

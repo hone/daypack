@@ -37,9 +37,9 @@ pub enum DaypackError {
     },
 
     /// A container lifecycle binary or runtime command exited with a non-zero status.
-    #[error("container command `{command}` failed with exit code {exit_code:?}: {stderr}")]
+    #[error("{}", format_container_failed(.command, *.exit_code, .stderr))]
     ContainerFailed {
-        /// Short identifier of the invoked command (e.g. `detector`, `builder`, `podman build`).
+        /// Short identifier of the invoked command (e.g. `creator-lite`, `detector`, `builder`, `podman pull`).
         command: String,
         /// Process exit code, if available.
         exit_code: Option<i32>,
@@ -48,5 +48,55 @@ pub enum DaypackError {
     },
 }
 
+fn format_container_failed(command: &str, exit_code: Option<i32>, stderr: &str) -> String {
+    let detail = stderr.trim();
+    match (exit_code, detail.is_empty()) {
+        (Some(code), true) => format!("container command `{command}` failed with exit code {code}"),
+        (Some(code), false) => {
+            format!("container command `{command}` failed with exit code {code}: {detail}")
+        }
+        (None, true) => format!("container command `{command}` failed"),
+        (None, false) => format!("container command `{command}` failed: {detail}"),
+    }
+}
+
 /// Convenience result alias for `daypack` operations.
 pub type Result<T> = std::result::Result<T, DaypackError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn container_failed_display_omits_colon_when_stderr_empty() {
+        let err = DaypackError::ContainerFailed {
+            command: "creator-lite".to_string(),
+            exit_code: Some(1),
+            stderr: String::new(),
+        };
+        assert_eq!(
+            err.to_string(),
+            "container command `creator-lite` failed with exit code 1"
+        );
+
+        let err_none = DaypackError::ContainerFailed {
+            command: "podman pull".to_string(),
+            exit_code: None,
+            stderr: "  \n".to_string(),
+        };
+        assert_eq!(
+            err_none.to_string(),
+            "container command `podman pull` failed"
+        );
+
+        let err_with_detail = DaypackError::ContainerFailed {
+            command: "podman pull".to_string(),
+            exit_code: Some(125),
+            stderr: "  unauthorized  \n".to_string(),
+        };
+        assert_eq!(
+            err_with_detail.to_string(),
+            "container command `podman pull` failed with exit code 125: unauthorized"
+        );
+    }
+}

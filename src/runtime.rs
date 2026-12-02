@@ -97,6 +97,9 @@ pub trait ContainerRuntime: Send + Sync {
     /// Implementations should batch lookups into a single runtime call (e.g., `podman image inspect`)
     /// and avoid spawning a subprocess when `image_refs` is empty.
     fn existing_images(&self, image_refs: &[String]) -> Result<BTreeSet<String>>;
+
+    /// Pulls `image_ref` from a remote registry into local container image storage.
+    fn pull_image(&self, image_ref: &str) -> Result<()>;
 }
 
 /// Rootless Podman implementation of [`ContainerRuntime`].
@@ -196,6 +199,12 @@ impl PodmanRuntime {
         ]);
         args.extend(image_refs.iter().cloned());
         args
+    }
+
+    /// Renders the exact `podman pull` CLI argument vector for `image_ref`
+    /// (pure helper for diagnostics/testing).
+    pub fn build_pull_args(image_ref: &str) -> Vec<String> {
+        vec!["pull".to_string(), image_ref.to_string()]
     }
 }
 
@@ -321,6 +330,23 @@ impl ContainerRuntime for PodmanRuntime {
         }
 
         Ok(found)
+    }
+
+    fn pull_image(&self, image_ref: &str) -> Result<()> {
+        let args = Self::build_pull_args(image_ref);
+        let output = Command::new(&self.binary)
+            .args(&args)
+            .output()
+            .map_err(fsutil::io_err(&self.binary))?;
+
+        if !output.status.success() {
+            return Err(DaypackError::ContainerFailed {
+                command: "podman pull".to_string(),
+                exit_code: Some(fsutil::status_exit_code(output.status)),
+                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            });
+        }
+        Ok(())
     }
 }
 
@@ -481,6 +507,14 @@ mod tests {
                 "localhost/cnb-layer/aaa",
                 "localhost/cnb-layer/bbb",
             ]
+        );
+    }
+
+    #[test]
+    fn build_pull_args_formats_pull_command() {
+        assert_eq!(
+            PodmanRuntime::build_pull_args("ghcr.io/hone/daypack-creator:v0.1.0"),
+            vec!["pull", "ghcr.io/hone/daypack-creator:v0.1.0"]
         );
     }
 
