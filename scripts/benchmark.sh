@@ -14,11 +14,13 @@ else
 fi
 
 echo "=== 2. Build release daypack binary ==="
-MUSL_TARGET="$(uname -m)-unknown-linux-musl"
 BUILD_TARGET="${DAYPACK_TARGET:-}"
-if [[ -z "${BUILD_TARGET}" ]] && command -v rustup >/dev/null 2>&1 \
-   && rustup target list --installed 2>/dev/null | grep -Fxq "${MUSL_TARGET}"; then
-  BUILD_TARGET="${MUSL_TARGET}"
+if [[ -z "${BUILD_TARGET}" && "$(uname -s)" == "Linux" ]]; then
+  MUSL_TARGET="$(uname -m)-unknown-linux-musl"
+  if command -v rustup >/dev/null 2>&1 \
+     && rustup target list --installed 2>/dev/null | grep -Fxq "${MUSL_TARGET}"; then
+    BUILD_TARGET="${MUSL_TARGET}"
+  fi
 fi
 
 if [[ -n "${BUILD_TARGET}" ]]; then
@@ -26,10 +28,28 @@ if [[ -n "${BUILD_TARGET}" ]]; then
   cargo build --release --target "${BUILD_TARGET}" --manifest-path "${DAYPACK_ROOT}/Cargo.toml"
   DAYPACK_BIN="${DAYPACK_ROOT}/target/${BUILD_TARGET}/release/daypack"
 else
-  echo "Building host release binary (install ${MUSL_TARGET} via rustup for cross-distro static builds)"
+  echo "Building host release binary"
   cargo build --release --manifest-path "${DAYPACK_ROOT}/Cargo.toml"
   DAYPACK_BIN="${DAYPACK_ROOT}/target/release/daypack"
 fi
+
+EXTRA_BUILD_FLAGS=()
+if [[ -n "${DAYPACK_BUILD_FLAGS:-}" ]]; then
+  # shellcheck disable=SC2206
+  EXTRA_BUILD_FLAGS=(${DAYPACK_BUILD_FLAGS})
+fi
+
+now_ms() {
+  if date +%s%3N 2>/dev/null | grep -Eq '^[0-9]+$'; then
+    date +%s%3N
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import time; print(int(time.time() * 1000))'
+  elif command -v perl >/dev/null 2>&1; then
+    perl -MTime::HiRes=time -e 'printf "%.0f\n", time() * 1000'
+  else
+    echo $(( $(date +%s) * 1000 ))
+  fi
+}
 
 WORK_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/daypack-bench.XXXXXX")"
 PRE_IMAGES_FILE="${WORK_ROOT}/pre-existing-images.txt"
@@ -77,30 +97,30 @@ run_mode_suite() {
 
   echo "--- Repo A cold build (jq 1.7) ---"
   "${DAYPACK_BIN}" --data-dir "${data_dir}" --workspace "${repo_a}" \
-    build --quiet -b "${BP_DIR}" --share-mode "${mode}"
+    build --quiet -b "${BP_DIR}" --share-mode "${mode}" ${EXTRA_BUILD_FLAGS[@]+"${EXTRA_BUILD_FLAGS[@]}"}
 
   echo "--- Repo A warm no-op build (jq 1.7) ---"
   local warm_start warm_end warm_ms
-  warm_start="$(date +%s%N)"
+  warm_start="$(now_ms)"
   "${DAYPACK_BIN}" --data-dir "${data_dir}" --workspace "${repo_a}" \
-    build --quiet -b "${BP_DIR}" --share-mode "${mode}"
-  warm_end="$(date +%s%N)"
-  warm_ms=$(( (warm_end - warm_start) / 1000000 ))
+    build --quiet -b "${BP_DIR}" --share-mode "${mode}" ${EXTRA_BUILD_FLAGS[@]+"${EXTRA_BUILD_FLAGS[@]}"}
+  warm_end="$(now_ms)"
+  warm_ms=$(( warm_end - warm_start ))
   check_target "warm build (${mode})" "${warm_ms}" 500
 
   echo "--- Repo A exec jq --version ---"
   local exec_start exec_end exec_ms exec_out
-  exec_start="$(date +%s%N)"
+  exec_start="$(now_ms)"
   exec_out="$("${DAYPACK_BIN}" --data-dir "${data_dir}" --workspace "${repo_a}" exec -- jq --version)"
-  exec_end="$(date +%s%N)"
-  exec_ms=$(( (exec_end - exec_start) / 1000000 ))
+  exec_end="$(now_ms)"
+  exec_ms=$(( exec_end - exec_start ))
   echo "  output: ${exec_out} (boot+exec=${exec_ms}ms)"
   [[ "${exec_out}" == "jq-1.7" ]]
   check_target "exec boot (${mode})" "${exec_ms}" 300
 
   echo "--- Repo B cold build (jq 1.7 — cross-repo sharing test) ---"
   "${DAYPACK_BIN}" --data-dir "${data_dir}" --workspace "${repo_b}" \
-    build --quiet -b "${BP_DIR}" --share-mode "${mode}"
+    build --quiet -b "${BP_DIR}" --share-mode "${mode}" ${EXTRA_BUILD_FLAGS[@]+"${EXTRA_BUILD_FLAGS[@]}"}
 
   echo "--- Repo B exec jq --version ---"
   exec_out="$("${DAYPACK_BIN}" --data-dir "${data_dir}" --workspace "${repo_b}" exec -- jq --version)"
@@ -110,7 +130,7 @@ run_mode_suite() {
   echo "--- Repo A version bump (1.7 -> 1.7.1, verifying zero EROFS) ---"
   echo "1.7.1" > "${repo_a}/.jq-version"
   "${DAYPACK_BIN}" --data-dir "${data_dir}" --workspace "${repo_a}" \
-    build --quiet -b "${BP_DIR}" --share-mode "${mode}"
+    build --quiet -b "${BP_DIR}" --share-mode "${mode}" ${EXTRA_BUILD_FLAGS[@]+"${EXTRA_BUILD_FLAGS[@]}"}
 
   exec_out="$("${DAYPACK_BIN}" --data-dir "${data_dir}" --workspace "${repo_a}" exec -- jq --version)"
   echo "  Repo A after bump: ${exec_out}"
@@ -141,7 +161,7 @@ echo "=== Greenfield empty-dir test (reusing data-bind shared store, -e TOY_JQ_V
 greenfield="${WORK_ROOT}/greenfield"
 mkdir -p "${greenfield}"
 "${DAYPACK_BIN}" --data-dir "${WORK_ROOT}/data-bind" --workspace "${greenfield}" \
-  build --quiet -b "${BP_DIR}" -e TOY_JQ_VERSION=1.7.1 --share-mode bind
+  build --quiet -b "${BP_DIR}" -e TOY_JQ_VERSION=1.7.1 --share-mode bind ${EXTRA_BUILD_FLAGS[@]+"${EXTRA_BUILD_FLAGS[@]}"}
 gf_out="$("${DAYPACK_BIN}" --data-dir "${WORK_ROOT}/data-bind" --workspace "${greenfield}" exec -- jq --version)"
 echo "  greenfield output: ${gf_out}"
 [[ "${gf_out}" == "jq-1.7.1" ]]

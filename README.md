@@ -33,23 +33,29 @@ podman build -t localhost/daypack-base:fedora44 -f Containerfile .
 ```
 
 ### 2. Build `daypack`
-For local development on matching host/builder distros:
+For local development on Linux (matching host/builder distros):
 ```bash
 cargo build --release
 ```
 
-For **cross-distro static builds** (runs inside Ubuntu, Debian, Alpine, Fedora, or distroless builders without glibc mismatches):
+For **cross-distro static Linux builds** (runs inside Ubuntu, Debian, Alpine, Fedora, or distroless builders without glibc mismatches):
 ```bash
 rustup target add x86_64-unknown-linux-musl
 cargo build --release --target x86_64-unknown-linux-musl
 ```
 
-*(Override the in-container binary path at runtime with `DAYPACK_CREATOR_BIN=/path/to/daypack` when testing cross-OS or custom binaries.)*
+For **macOS** (Apple Silicon or Intel):
+- **Tagged GitHub Releases** default `--creator-image` to the version-matched multi-arch `ghcr.io/hone/daypack-creator:<tag>` OCI image (pulled automatically on first miss), so `daypack build` runs single-container `creator-lite` out of the box. *(Maintainer note: after the first tagged release, set the `ghcr.io/hone/daypack-creator` package visibility to **Public** in GitHub Packages so anonymous pulls succeed.)*
+- **Local source builds (`cargo build --release`)** have no baked-in creator image so your local `creator.rs` changes always run—pass `--no-creator` (or `DAYPACK_NO_CREATOR=1`, which runs `detector` → host `restore` → `builder`), `--creator-image <ref>`, or `--creator-bin <linux-elf>`.
+- On **Windows**, run the Linux `daypack` binary inside WSL2 (matching [CNB RFC 0133](https://github.com/buildpacks/rfcs/blob/main/text/0133-remove-windows-containers-support.md), `daypack` targets Linux containers only).
 
 ### 3. Build & launch a dev environment
 ```bash
 # Build workspace with a local buildpack (default: --share-mode=bind)
 daypack -w /path/to/repo build -b ./fixtures/toy-jq
+
+# Local source dev on macOS (or offline / older runtimes without type=image)
+daypack -w /path/to/repo build --no-creator -b ./fixtures/toy-jq
 
 # Open an interactive shell via /cnb/lifecycle/launcher
 daypack -w /path/to/repo shell
@@ -68,12 +74,16 @@ daypack -w /path/to/repo clean
 
 | Command | Description |
 | :--- | :--- |
-| `daypack build` | Run `analyze` → single-container `creator-lite` (`detect → restore → build`) → `export`. Accepts `--builder`, `-b/--buildpack`, `-e/--env KEY=VALUE`, `--share-mode off\|bind\|image`, and `-q/--quiet`. |
+| `daypack build` | Run `analyze` → single-container `creator-lite` (or `--no-creator` phased `detect → host restore → build`) → `export`. Accepts `--builder`, `-b/--buildpack`, `-e/--env KEY=VALUE`, `--share-mode off\|bind\|image`, `--no-creator`, `--creator-image <ref>`, `--creator-bin <path>`, and `-q/--quiet`. |
 | `daypack shell` | Launch an interactive `bash` shell via `/cnb/lifecycle/launcher`. |
 | `daypack exec -- <cmd...>` | Execute a command inside the built dev environment via `/cnb/lifecycle/launcher`. |
 | `daypack inspect` | Read-only summary of `manifest.toml`, participating buildpacks, and active launch layers. |
 | `daypack clean [--include-home]` | Delete `projects/<hash>/` state without touching `/workspace` or `shared/`. |
 | `daypack creator-lite` | In-container plumbing orchestrator (`detect → restore → build`) invoked automatically by `daypack build`. |
+
+### Creator Modes
+- **Default (`creator`):** Runs `detect → restore → build` in **1 container**. Linux self-mounts its own ELF binary RO at `/cnb/daypack`; macOS releases mount `ghcr.io/hone/daypack-creator:<tag>` RO at `/cnb/daypack-bin` (`--creator-image` / `DAYPACK_CREATOR_IMAGE`). Override with `--creator-bin <linux-elf>` (`DAYPACK_CREATOR_BIN`) or `--creator-image <ref>`.
+- **`--no-creator` (`DAYPACK_NO_CREATOR=1`):** Runs `/cnb/lifecycle/detector` and `/cnb/lifecycle/builder` in **2 separate containers** with `restore` on the host—requiring no Linux creator binary or OCI image. Explicit CLI flags always override exported `DAYPACK_*` creator env vars.
 
 ### Layer Sharing Modes (`--share-mode`)
 Buildpacks opt reusable `launch = true, build = false, cache = false` layers into cross-project sharing by setting `daypack_share = true` in `<layer>.toml` `[metadata]`:
@@ -96,4 +106,7 @@ cargo fmt --check \
 
 # Live rootless Podman end-to-end benchmark across off, bind, and image modes
 ./scripts/benchmark.sh
+
+# On macOS source builds, pass --no-creator (or DAYPACK_CREATOR_IMAGE / DAYPACK_CREATOR_BIN)
+DAYPACK_BUILD_FLAGS="--no-creator" ./scripts/benchmark.sh
 ```
