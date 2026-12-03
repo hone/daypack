@@ -513,8 +513,8 @@ mod tests {
     #[test]
     fn build_pull_args_formats_pull_command() {
         assert_eq!(
-            PodmanRuntime::build_pull_args("ghcr.io/hone/daypack-creator:v0.1.0"),
-            vec!["pull", "ghcr.io/hone/daypack-creator:v0.1.0"]
+            PodmanRuntime::build_pull_args("ghcr.io/hone/daypack:v0.1.0"),
+            vec!["pull", "ghcr.io/hone/daypack:v0.1.0"]
         );
     }
 

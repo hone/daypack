@@ -418,11 +418,10 @@ mod tests {
             CreatorMode::Disabled
         );
 
-        let image_args =
-            parse_build(&["--creator-image", "ghcr.io/hone/daypack-creator:v0.1.0"]).unwrap();
+        let image_args = parse_build(&["--creator-image", "ghcr.io/hone/daypack:v0.1.0"]).unwrap();
         assert_eq!(
             resolve_cli_creator_mode_with_env(&image_args, None, None, None).unwrap(),
-            CreatorMode::Image("ghcr.io/hone/daypack-creator:v0.1.0".to_string())
+            CreatorMode::Image("ghcr.io/hone/daypack:v0.1.0".to_string())
         );
 
         let bin_args = parse_build(&["--creator-bin", "/tmp/daypack"]).unwrap();

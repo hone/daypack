@@ -1666,7 +1666,7 @@ fn test_inv10_creator_image_mount_and_pull_on_miss() {
 
     let rt = FakeRuntime::new(FakeScenario::ToyJq);
     let daypack = Daypack::new(Store::new(data.path()), rt.clone());
-    let creator_ref = "ghcr.io/hone/daypack-creator:v0.1.0";
+    let creator_ref = "ghcr.io/hone/daypack:v0.1.0";
 
     // Empty / whitespace image ref fails fast with 0 container runs.
     let empty_err = daypack

@@ -45,7 +45,7 @@ cargo build --release --target x86_64-unknown-linux-musl
 ```
 
 For **macOS** (Apple Silicon or Intel):
-- **Tagged GitHub Releases** default `--creator-image` to the version-matched multi-arch `ghcr.io/hone/daypack-creator:<tag>` OCI image (pulled automatically on first miss), so `daypack build` runs single-container `creator-lite` out of the box. *(Maintainer note: after the first tagged release, set the `ghcr.io/hone/daypack-creator` package visibility to **Public** in GitHub Packages so anonymous pulls succeed.)*
+- **Tagged GitHub Releases** default `--creator-image` to the version-matched multi-arch `ghcr.io/hone/daypack:<tag>` OCI image (pulled automatically on first miss), so `daypack build` runs single-container `creator-lite` out of the box. *(Maintainer note: after the first tagged release, set the `ghcr.io/hone/daypack` package visibility to **Public** in GitHub Packages so anonymous pulls succeed.)*
 - **Local source builds (`cargo build --release`)** have no baked-in creator image so your local `creator.rs` changes always run—pass `--no-creator` (or `DAYPACK_NO_CREATOR=1`, which runs `detector` → host `restore` → `builder`), `--creator-image <ref>`, or `--creator-bin <linux-elf>`.
 - On **Windows**, run the Linux `daypack` binary inside WSL2 (matching [CNB RFC 0133](https://github.com/buildpacks/rfcs/blob/main/text/0133-remove-windows-containers-support.md), `daypack` targets Linux containers only).
 
@@ -82,7 +82,7 @@ daypack -w /path/to/repo clean
 | `daypack creator-lite` | In-container plumbing orchestrator (`detect → restore → build`) invoked automatically by `daypack build`. |
 
 ### Creator Modes
-- **Default (`creator`):** Runs `detect → restore → build` in **1 container**. Linux self-mounts its own ELF binary RO at `/cnb/daypack`; macOS releases mount `ghcr.io/hone/daypack-creator:<tag>` RO at `/cnb/daypack-bin` (`--creator-image` / `DAYPACK_CREATOR_IMAGE`). Override with `--creator-bin <linux-elf>` (`DAYPACK_CREATOR_BIN`) or `--creator-image <ref>`.
+- **Default (`creator`):** Runs `detect → restore → build` in **1 container**. Linux self-mounts its own ELF binary RO at `/cnb/daypack`; macOS releases mount `ghcr.io/hone/daypack:<tag>` RO at `/cnb/daypack-bin` (`--creator-image` / `DAYPACK_CREATOR_IMAGE`). Override with `--creator-bin <linux-elf>` (`DAYPACK_CREATOR_BIN`) or `--creator-image <ref>`.
 - **`--no-creator` (`DAYPACK_NO_CREATOR=1`):** Runs `/cnb/lifecycle/detector` and `/cnb/lifecycle/builder` in **2 separate containers** with `restore` on the host—requiring no Linux creator binary or OCI image. Explicit CLI flags always override exported `DAYPACK_*` creator env vars.
 
 ### Layer Sharing Modes (`--share-mode`)

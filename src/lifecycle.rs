@@ -1760,18 +1760,18 @@ mod tests {
         let non_linux_rel = resolve_creator_mode_for_os(
             &CreatorMode::Default,
             false,
-            Some("ghcr.io/hone/daypack-creator:v0.1.0"),
+            Some("ghcr.io/hone/daypack:v0.1.0"),
             || unreachable!(),
         )
         .unwrap();
         assert_eq!(
             non_linux_rel,
-            ResolvedCreator::Image("ghcr.io/hone/daypack-creator:v0.1.0".to_string())
+            ResolvedCreator::Image("ghcr.io/hone/daypack:v0.1.0".to_string())
         );
 
         // Explicit Image trims whitespace and rejects empty refs.
         let img = resolve_creator_mode_for_os(
-            &CreatorMode::Image("  ghcr.io/hone/daypack-creator:v0.2.0  ".to_string()),
+            &CreatorMode::Image("  ghcr.io/hone/daypack:v0.2.0  ".to_string()),
             false,
             None,
             || unreachable!(),
@@ -1779,7 +1779,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             img,
-            ResolvedCreator::Image("ghcr.io/hone/daypack-creator:v0.2.0".to_string())
+            ResolvedCreator::Image("ghcr.io/hone/daypack:v0.2.0".to_string())
         );
         let empty_img = resolve_creator_mode_for_os(
             &CreatorMode::Image("   ".to_string()),
@@ -1842,7 +1842,7 @@ mod tests {
             mounts: Vec::new(),
             stdio: ContainerStdio::Capture,
         };
-        let image_ref = "ghcr.io/hone/daypack-creator:v0.1.0";
+        let image_ref = "ghcr.io/hone/daypack:v0.1.0";
 
         // Case 1: verbose cold miss emits exact RFC pull notice and calls existing_images once.
         let rt_verbose = StubRuntime {
