@@ -57,14 +57,14 @@ jobs:
         with:
           name: creator-linux-${{ matrix.oci_arch }}
           path: dist/creator/daypack-linux-${{ matrix.oci_arch }}
-          retention-days: 1
+          retention-days: 7
 
       - name: Upload Linux release archive
         uses: actions/upload-artifact@v4
         with:
           name: release-${{ matrix.target }}
           path: dist/release/daypack-*.tar.gz
-          retention-days: 1
+          retention-days: 7
 
   creator-image:
     name: Push Multi-Arch Creator Image (GHCR)
@@ -121,15 +121,9 @@ jobs:
             org.opencontainers.image.description=Static Linux daypack binary for single-container CNB creator-lite builds
 
   build-macos:
-    name: Build macOS (${{ matrix.target }})
+    name: Build macOS (aarch64 + x86_64)
     needs: creator-image
-    runs-on: macos-15
-    strategy:
-      fail-fast: false
-      matrix:
-        target:
-          - aarch64-apple-darwin
-          - x86_64-apple-darwin
+    runs-on: macos-latest
 
     steps:
       - name: Checkout
@@ -140,33 +134,32 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
 
-      - name: Build macOS binary with pinned default creator image
-        shell: bash
-        run: |
-          set -euo pipefail
-          owner="$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
-          export DAYPACK_DEFAULT_CREATOR_IMAGE="ghcr.io/${owner}/daypack:${GITHUB_REF_NAME}"
-          cargo build --release --locked --target ${{ matrix.target }}
-
-      - name: Package macOS release archive
+      - name: Build and package macOS release archives
         shell: bash
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          bin="target/${{ matrix.target }}/release/daypack"
-          chmod 0755 "${bin}"
-          mkdir -p dist/release stage
-          cp "${bin}" README.md stage/
-          tar -C stage -czf "dist/release/daypack-${tag}-${{ matrix.target }}.tar.gz" daypack README.md
+          owner="$(printf '%s' "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          export DAYPACK_DEFAULT_CREATOR_IMAGE="ghcr.io/${owner}/daypack:${tag}"
+          mkdir -p dist/release
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release --locked --target "${target}"
+            bin="target/${target}/release/daypack"
+            chmod 0755 "${bin}"
+            rm -rf stage
+            mkdir -p stage
+            cp "${bin}" README.md stage/
+            tar -C stage -czf "dist/release/daypack-${tag}-${target}.tar.gz" daypack README.md
+          done
 
-      - name: Upload macOS release archive
+      - name: Upload macOS release archives
         uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.target }}
+          name: release-macos
           path: dist/release/daypack-*.tar.gz
-          retention-days: 1
+          retention-days: 7
 
   release:
     name: Publish GitHub Release
@@ -182,6 +175,24 @@ jobs:
           pattern: release-*
           path: release-assets
           merge-multiple: true
+
+      - name: Verify all release archives are present
+        working-directory: release-assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          for target in \
+            x86_64-unknown-linux-musl \
+            aarch64-unknown-linux-musl \
+            aarch64-apple-darwin \
+            x86_64-apple-darwin; do
+            archive="daypack-${tag}-${target}.tar.gz"
+            if [[ ! -f "${archive}" ]]; then
+              echo "error: missing expected release archive ${archive}" >&2
+              exit 1
+            fi
+          done
 
       - name: Generate SHA-256 checksums
         working-directory: release-assets
