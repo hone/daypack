@@ -8,17 +8,21 @@ Standalone Rust Cloud Native Buildpacks (CNB) Platform (`CNB_PLATFORM_API=0.15`,
 
 ```text
 Host (`daypack build`)
- ├─ Phase 1 (`analyze`):   writes /layers/analyzed.toml (+ /layers/sbom/launch/ & order.toml),
+ ├─ Phase 1 (`analyze`):   loads disposable `projects/<hash>/cache-index.toml`,
+ │                         writes /layers/analyzed.toml (+ /layers/sbom/launch/ & order.toml),
  │                         batches `podman image inspect` once in `--share-mode=image`,
  │                         and stages optional RO CNB_CACHE_DIR/shared-layers.toml
- ├─ Phases 2–4 (1 container: `/cnb/daypack creator-lite`, mounted RO):
+ ├─ Phases 2–4 (adaptive 1-container `/cnb/daypack creator-lite`, mounted RO):
  │    ├─ `detect`:         unmodified Go `/cnb/lifecycle/detector`
- │    ├─ `restore`:        in-process Rust restore (CNB 8-row cleanup + metadata/SBOM restore
- │    │                    + updates `/layers/analyzed.toml` with winning opaque handles)
+ │    ├─ `restore`:        in-process Rust restore (CNB 8-row cleanup + provide-bound exact match
+ │    │                    + metadata/SBOM restore + updates `/layers/analyzed.toml`)
+ │    ├─ (on cross-repo `cache = true` hit only): exits 75 → host CoW-clones `shared/.../content/`
+ │    │                    into `projects/<hash>/layers/` (FICLONE / APFS clonefile / copy+warn)
  │    └─ `build`:          unmodified Go `/cnb/lifecycle/builder`
- └─ Phase 5 (`export`):    resolves restored handles strictly via host allowlist,
-                           promotes `daypack_share = true` layers into `shared/`,
-                           and writes `projects/<hash>/manifest.toml`
+ └─ Phase 5 (`export`):    validates handles via host allowlist, skips re-hashing unchanged
+                           `cache = true` layers via `lstat` (`cache-index.toml`), promotes
+                           `daypack_share = true` layers (incl. `cache = true` / `launch = false`)
+                           into `shared/`, and writes launch-only `projects/<hash>/manifest.toml`
 
 Host (`daypack shell` / `daypack exec`)
  └─ Runs unmodified `/cnb/lifecycle/launcher` with `/workspace`, isolated per-project `$HOME`,
@@ -86,10 +90,12 @@ daypack -w /path/to/repo clean
 - **`--no-creator` (`DAYPACK_NO_CREATOR=1`):** Runs `/cnb/lifecycle/detector` and `/cnb/lifecycle/builder` in **2 separate containers** with `restore` on the host—requiring no Linux creator binary or OCI image. Explicit CLI flags always override exported `DAYPACK_*` creator env vars.
 
 ### Layer Sharing Modes (`--share-mode`)
-Buildpacks opt reusable `launch = true, build = false, cache = false` layers into cross-project sharing by setting `daypack_share = true` in `<layer>.toml` `[metadata]`:
+Buildpacks opt reusable layers—either `launch = true, build = false, cache = false` **or any `cache = true` combination** (including `build = true, cache = true, launch = true` toolchains and `build = true, cache = true, launch = false` build-only CLIs)—into cross-project sharing by setting `daypack_share = true` in `<layer>.toml` `[metadata]`:
+- **Exact matching (`daypack_provides`):** Cross-project `shared/` restoration matches strictly against `plan.toml` requirements where `req.name == daypack_provides` (defaulting to the `<layer>` directory name when `daypack_provides` is omitted, with zero cross-name fallback) and `[metadata]` (excluding `daypack_*` keys) is strictly equal to `req.metadata`.
+- **CoW hydration & `lstat` warm fast-path:** Warm builds stay **1 container** and read **0 file bytes** on unchanged `cache = true` exports via host-only `projects/<hash>/cache-index.toml`; first-time cross-repo hydration uses native host CoW reflinks (`FICLONE` on Linux Btrfs/XFS, `clonefile(2)` on macOS APFS, recursive copy + warning on `ext4`) so `shared/` is never mounted into build containers.
 - `bind` *(default)*: Content-addressed immutable directories under `$DAYPACK_DATA_DIR/shared/` mounted RO via `--mount type=bind,ro=true`.
-- `image`: Content-addressed 1-layer `FROM scratch` local OCI images (`localhost/cnb-layer/<sha256>`) mounted RO via `--mount type=image,rw=false`.
-- `off`: Strictly project-local (`projects/<hash>/exported/`); never reads or writes `shared/`.
+- `image`: Content-addressed 1-layer `FROM scratch` local OCI images (`localhost/cnb-layer/<sha256>`) mounted RO via `--mount type=image,rw=false` for `launch = true` layers (retaining `shared/.../content/` for `cache = true` build-time hydration and skipping OCI image builds when `launch = false`).
+- `off`: Strictly project-local (`projects/<hash>/exported/` and `projects/<hash>/layers/`); never reads or writes `shared/`.
 
 Configuration precedence follows standard CNB/`pack`: **CLI flags > `project.toml` (`[io.buildpacks]`) > default builder (`localhost/daypack-base:fedora44`)**.
 
