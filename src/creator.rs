@@ -1812,4 +1812,140 @@ mod tests {
         assert!(!l2.join("hone_toy-jq/jq.sbom.cdx.json").exists());
         assert!(victim.join("sbom.cdx.json").is_file());
     }
+
+    mod proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn arb_toml_value() -> impl Strategy<Value = toml::Value> {
+            prop_oneof![
+                "[a-zA-Z0-9._-]{0,16}".prop_map(toml::Value::String),
+                (-10_000i64..10_000).prop_map(toml::Value::Integer),
+                any::<bool>().prop_map(toml::Value::Boolean),
+                prop::collection::vec("[a-z0-9._-]{0,10}", 0..4).prop_map(|items| {
+                    toml::Value::Array(items.into_iter().map(toml::Value::String).collect())
+                }),
+            ]
+        }
+
+        fn arb_identity_key() -> impl Strategy<Value = String> {
+            "[a-z][a-z0-9_]{0,12}".prop_filter("must not start with daypack_", |k| {
+                !k.starts_with("daypack_")
+            })
+        }
+
+        fn arb_daypack_key() -> impl Strategy<Value = String> {
+            "[a-z0-9_]{1,10}"
+                .prop_map(|s| format!("daypack_{s}"))
+                .prop_filter("exclude binding daypack_provides", |k| {
+                    k != "daypack_provides"
+                })
+        }
+
+        fn arb_identity_table(min: usize, max: usize) -> impl Strategy<Value = toml::Table> {
+            prop::collection::btree_map(arb_identity_key(), arb_toml_value(), min..max)
+                .prop_map(|m| m.into_iter().collect())
+        }
+
+        fn arb_daypack_table() -> impl Strategy<Value = toml::Table> {
+            prop::collection::btree_map(arb_daypack_key(), arb_toml_value(), 0..4)
+                .prop_map(|m| m.into_iter().collect())
+        }
+
+        fn merge_tables(base: &toml::Table, extra: &toml::Table) -> toml::Table {
+            let mut out = base.clone();
+            for (k, v) in extra {
+                out.insert(k.clone(), v.clone());
+            }
+            out
+        }
+
+        proptest! {
+            #[test]
+            fn prop_daypack_keys_never_affect_exact_match(
+                req_meta in arb_identity_table(0, 6),
+                cand_meta in arb_identity_table(0, 6),
+                daypack_a in arb_daypack_table(),
+                daypack_b in arb_daypack_table(),
+                req_name in "[a-z][a-z0-9-]{0,8}",
+                layer_name in "[a-z][a-z0-9-]{0,8}",
+            ) {
+                let base = metadata_matches_exact(&cand_meta, &req_name, &req_meta, &layer_name);
+                let with_a = merge_tables(&cand_meta, &daypack_a);
+                let with_b = merge_tables(&cand_meta, &daypack_b);
+                prop_assert_eq!(base, metadata_matches_exact(&with_a, &req_name, &req_meta, &layer_name));
+                prop_assert_eq!(base, metadata_matches_exact(&with_b, &req_name, &req_meta, &layer_name));
+            }
+
+            #[test]
+            fn prop_extra_non_daypack_key_always_rejected(
+                req_meta in arb_identity_table(1, 6),
+                daypack_keys in arb_daypack_table(),
+                extra_key in arb_identity_key(),
+                extra_val in arb_toml_value(),
+                layer_name in "[a-z][a-z0-9-]{0,8}",
+            ) {
+                prop_assume!(!req_meta.contains_key(&extra_key));
+                let mut layer_meta = merge_tables(&req_meta, &daypack_keys);
+                layer_meta.insert(extra_key, extra_val);
+                prop_assert!(!metadata_matches_exact(&layer_meta, &layer_name, &req_meta, &layer_name));
+            }
+
+            #[test]
+            fn prop_removed_key_or_mutated_value_always_rejected(
+                req_meta in arb_identity_table(1, 6),
+                daypack_keys in arb_daypack_table(),
+                idx_seed in any::<usize>(),
+                alt_val in arb_toml_value(),
+                layer_name in "[a-z][a-z0-9-]{0,8}",
+            ) {
+                let exact = merge_tables(&req_meta, &daypack_keys);
+                prop_assert!(metadata_matches_exact(&exact, &layer_name, &req_meta, &layer_name));
+
+                let keys: Vec<&String> = req_meta.keys().collect();
+                let victim = keys[idx_seed % keys.len()];
+
+                let mut removed = exact.clone();
+                removed.remove(victim);
+                prop_assert!(!metadata_matches_exact(&removed, &layer_name, &req_meta, &layer_name));
+
+                prop_assume!(req_meta.get(victim) != Some(&alt_val));
+                let mut mutated = exact;
+                mutated.insert(victim.clone(), alt_val);
+                prop_assert!(!metadata_matches_exact(&mutated, &layer_name, &req_meta, &layer_name));
+            }
+
+            #[test]
+            fn prop_empty_req_metadata_matches_iff_name_and_empty_identity(
+                identity_meta in arb_identity_table(0, 5),
+                daypack_keys in arb_daypack_table(),
+                req_name in "[a-z][a-z0-9-]{0,6}",
+                layer_name in "[a-z][a-z0-9-]{0,6}",
+            ) {
+                let layer_meta = merge_tables(&identity_meta, &daypack_keys);
+                let empty = toml::Table::new();
+                let expected = req_name == layer_name && identity_meta.is_empty();
+                prop_assert_eq!(
+                    metadata_matches_exact(&layer_meta, &req_name, &empty, &layer_name),
+                    expected
+                );
+            }
+
+            #[test]
+            fn prop_daypack_provides_binds_strict_name(
+                req_meta in arb_identity_table(0, 5),
+                daypack_keys in arb_daypack_table(),
+                layer_name in "[a-z][a-z0-9-]{0,6}",
+                provides in "[a-z][a-z0-9-]{0,6}",
+                req_name in "[a-z][a-z0-9-]{0,6}",
+            ) {
+                let mut layer_meta = merge_tables(&req_meta, &daypack_keys);
+                layer_meta.insert("daypack_provides".to_string(), toml::Value::String(provides.clone()));
+                prop_assert_eq!(
+                    metadata_matches_exact(&layer_meta, &req_name, &req_meta, &layer_name),
+                    req_name == provides
+                );
+            }
+        }
+    }
 }

@@ -1052,4 +1052,151 @@ mod tests {
         );
         assert!(!target.exists());
     }
+
+    mod proptests {
+        use super::*;
+        use crate::store::Store;
+        use proptest::prelude::*;
+
+        #[derive(Debug, Clone)]
+        struct FileSpec {
+            rel: String,
+            bytes: Vec<u8>,
+            mode: u32,
+        }
+
+        #[derive(Debug, Clone)]
+        struct SymlinkSpec {
+            rel: String,
+            target: String,
+        }
+
+        fn arb_mode() -> impl Strategy<Value = u32> {
+            prop_oneof![Just(0o644u32), Just(0o755u32), Just(0o600u32)]
+        }
+
+        fn arb_file_specs(min: usize, max: usize) -> impl Strategy<Value = Vec<FileSpec>> {
+            prop::collection::vec(
+                (
+                    0u8..3,
+                    prop::collection::vec(any::<u8>(), 0..64),
+                    arb_mode(),
+                ),
+                min..max,
+            )
+            .prop_map(|items| {
+                items
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (depth, bytes, mode))| {
+                        let rel = match depth {
+                            0 => format!("f{i}.bin"),
+                            1 => format!("sub/f{i}.bin"),
+                            _ => format!("sub/deep/f{i}.bin"),
+                        };
+                        FileSpec { rel, bytes, mode }
+                    })
+                    .collect()
+            })
+        }
+
+        fn arb_symlink_specs(min: usize, max: usize) -> impl Strategy<Value = Vec<SymlinkSpec>> {
+            prop::collection::vec("[a-z0-9/_-]{1,12}", min..max).prop_map(|targets| {
+                targets
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, target)| SymlinkSpec {
+                        rel: format!("links/l{i}"),
+                        target,
+                    })
+                    .collect()
+            })
+        }
+
+        fn materialize_tree(root: &Path, files: &[FileSpec], links: &[SymlinkSpec]) {
+            fs::create_dir_all(root).unwrap();
+            for file in files {
+                let path = root.join(&file.rel);
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent).unwrap();
+                }
+                fs::write(&path, &file.bytes).unwrap();
+                set_mode(&path, file.mode);
+            }
+            for link in links {
+                let path = root.join(&link.rel);
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent).unwrap();
+                }
+                std::os::unix::fs::symlink(&link.target, &path).unwrap();
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(32))]
+
+            #[test]
+            fn prop_clone_dir_cow_preserves_store_hash_directory(
+                files in arb_file_specs(0, 6),
+                links in arb_symlink_specs(0, 4),
+            ) {
+                let tmp = TestTempDir::new("prop-clone");
+                let src = tmp.path().join("src");
+                let dst = tmp.path().join("dst");
+                materialize_tree(&src, &files, &links);
+
+                let outcome = clone_dir_cow(&src, &dst).unwrap();
+                prop_assert!(matches!(outcome, CloneOutcome::Reflinked | CloneOutcome::Copied));
+                prop_assert_eq!(
+                    Store::hash_directory(&src).unwrap(),
+                    Store::hash_directory(&dst).unwrap()
+                );
+            }
+
+            #[test]
+            fn prop_fingerprint_dir_lstat_deterministic_and_mutation_sensitive(
+                files in arb_file_specs(1, 5),
+                links in arb_symlink_specs(1, 3),
+            ) {
+                let tmp = TestTempDir::new("prop-fp");
+                let dir = tmp.path().join("layer");
+                materialize_tree(&dir, &files, &links);
+
+                let fp0 = fingerprint_dir_lstat(&dir).unwrap();
+                prop_assert_eq!(&fp0, &fingerprint_dir_lstat(&dir).unwrap());
+
+                // 1. Content mutation (append byte -> size always changes).
+                let first_file = dir.join(&files[0].rel);
+                let mut mutated_bytes = files[0].bytes.clone();
+                mutated_bytes.push(b'!');
+                fs::write(&first_file, &mutated_bytes).unwrap();
+                let fp_content = fingerprint_dir_lstat(&dir).unwrap();
+                prop_assert_ne!(&fp0, &fp_content);
+
+                // 2. Mode change (always pick a different safe mode).
+                let next_mode = if files[0].mode == 0o755 { 0o644 } else { 0o755 };
+                set_mode(&first_file, next_mode);
+                let fp_chmod = fingerprint_dir_lstat(&dir).unwrap();
+                prop_assert_ne!(&fp_content, &fp_chmod);
+
+                // 3. Symlink target change.
+                let first_link = dir.join(&links[0].rel);
+                fs::remove_file(&first_link).unwrap();
+                std::os::unix::fs::symlink(format!("{}-alt", links[0].target), &first_link).unwrap();
+                let fp_link = fingerprint_dir_lstat(&dir).unwrap();
+                prop_assert_ne!(&fp_chmod, &fp_link);
+
+                // 4. Add file.
+                let probe = dir.join("added_probe.txt");
+                fs::write(&probe, b"probe").unwrap();
+                let fp_add = fingerprint_dir_lstat(&dir).unwrap();
+                prop_assert_ne!(&fp_link, &fp_add);
+
+                // 5. Delete file.
+                fs::remove_file(&probe).unwrap();
+                let fp_del = fingerprint_dir_lstat(&dir).unwrap();
+                prop_assert_ne!(&fp_add, &fp_del);
+            }
+        }
+    }
 }

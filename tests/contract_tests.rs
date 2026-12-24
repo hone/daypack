@@ -10,13 +10,15 @@ use daypack::cnb::{
 };
 use daypack::creator::{
     self, CONTAINER_CACHE_DIR, CONTAINER_DAYPACK_IMAGE_DIR, CONTAINER_DAYPACK_IMAGE_ENTRYPOINT,
-    CONTAINER_DAYPACK_PATH, SHARED_LAYERS_FILENAME, SharedLayersToml,
+    CONTAINER_DAYPACK_PATH, CreatorLiteOutcome, HYDRATION_EXIT_CODE, HydrationRequest,
+    HydrationRequestEntry, SHARED_LAYERS_FILENAME, SharedLayerEntry, SharedLayersToml,
 };
 use daypack::{
-    BuildOptions, BuildPhaseTimings, BuildReport, ContainerOutput, ContainerRuntime, ContainerSpec,
-    ContainerStdio, CreatorLiteOptions, CreatorMode, Daypack, DaypackError, InspectReport,
-    LayerBacking, LayerOutcome, LayerReport, MountKind, PhaseTimings, PodmanRuntime,
-    ProjectManifest, ResolvedCreator, ShareMode, SharedLayer, Store, normalize_image_ref,
+    BuildOptions, BuildPhaseTimings, BuildReport, CacheIndex, CacheIndexEntry, CloneOutcome,
+    ContainerOutput, ContainerRuntime, ContainerSpec, ContainerStdio, CreatorLiteOptions,
+    CreatorMode, Daypack, DaypackError, InspectReport, LayerBacking, LayerOutcome, LayerReport,
+    MountKind, PhaseTimings, PodmanRuntime, ProjectManifest, ResolvedCreator, ShareMode,
+    SharedLayer, Store, normalize_image_ref,
 };
 
 // ---------------------------------------------------------------------------
@@ -75,6 +77,7 @@ struct BuilderEntrySnapshot {
 enum FakeScenario {
     ToyJq,
     MultiLayerTypes,
+    SharedCacheToolchain,
 }
 
 #[derive(Debug, Default)]
@@ -88,6 +91,7 @@ struct FakeState {
     detect_saw_analyzed_toml: Vec<Option<AnalyzedToml>>,
     cache_shared_layers_raw: Vec<Option<String>>,
     builder_snapshots: Vec<BuilderEntrySnapshot>,
+    builder_reused_layers: Vec<BTreeSet<String>>,
     tamper_analyzed_sha: Option<String>,
     launch_exit_code: i32,
 }
@@ -195,6 +199,55 @@ impl FakeRuntime {
                 fs::write(layers_dir.join("group.toml"), group_toml).expect("write group.toml");
                 fs::write(layers_dir.join("plan.toml"), plan_toml).expect("write plan.toml");
             }
+            FakeScenario::SharedCacheToolchain => {
+                let group_toml =
+                    "[[group]]\nid = \"hone/mise\"\nversion = \"0.1.0\"\napi = \"0.12\"\n";
+                let mut requires = Vec::new();
+
+                if let Ok(mise_ver) = fs::read_to_string(workspace_dir.join(".mise-cli")) {
+                    let mise_ver = mise_ver.trim().to_string();
+                    requires.push(format!(
+                        "[[entries.requires]]\nname = \"mise\"\n[entries.requires.metadata]\nmise_cli = \"{mise_ver}\"\n"
+                    ));
+                }
+                if let Ok(rust_ver) = fs::read_to_string(workspace_dir.join(".rust-spec")) {
+                    let rust_ver = rust_ver.trim().to_string();
+                    let mut meta_lines = vec![format!("version = \"{rust_ver}\"")];
+                    if let Ok(target) = fs::read_to_string(workspace_dir.join(".rust-target")) {
+                        meta_lines.push(format!("target = \"{}\"", target.trim()));
+                    }
+                    if let Ok(comps) = fs::read_to_string(workspace_dir.join(".rust-components")) {
+                        let list: Vec<String> = comps
+                            .lines()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| format!("\"{s}\""))
+                            .collect();
+                        meta_lines.push(format!("components = [{}]", list.join(", ")));
+                    }
+                    requires.push(format!(
+                        "[[entries.requires]]\nname = \"tool-rust\"\n[entries.requires.metadata]\n{}\n",
+                        meta_lines.join("\n")
+                    ));
+                }
+                if let Ok(py_ver) = fs::read_to_string(workspace_dir.join(".python-spec")) {
+                    let py_ver = py_ver.trim().to_string();
+                    requires.push(format!(
+                        "[[entries.requires]]\nname = \"tool-python\"\n[entries.requires.metadata]\nversion = \"{py_ver}\"\n"
+                    ));
+                }
+
+                let plan_toml = if requires.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "[[entries]]\n[[entries.providers]]\nid = \"hone/mise\"\nversion = \"0.1.0\"\n{}",
+                        requires.join("\n")
+                    )
+                };
+                fs::write(layers_dir.join("group.toml"), group_toml).expect("write group.toml");
+                fs::write(layers_dir.join("plan.toml"), plan_toml).expect("write plan.toml");
+            }
         }
     }
 
@@ -202,6 +255,7 @@ impl FakeRuntime {
         let bp_id = match self.scenario {
             FakeScenario::ToyJq => "hone/toy-jq",
             FakeScenario::MultiLayerTypes => "hone/multi",
+            FakeScenario::SharedCacheToolchain => "hone/mise",
         };
         let bp_dir = layers_dir.join(bp_id.replace('/', "_"));
         fs::create_dir_all(&bp_dir).expect("create bp layers dir");
@@ -347,6 +401,175 @@ impl FakeRuntime {
                     .unwrap();
                 }
             }
+            FakeScenario::SharedCacheToolchain => {
+                use std::os::unix::fs::PermissionsExt;
+
+                let mut reused = BTreeSet::new();
+
+                // Optional `mise` CLI build-only shared cache layer (build=true, cache=true, launch=false).
+                if let Ok(mise_ver) = fs::read_to_string(workspace_dir.join(".mise-cli")) {
+                    let mise_ver = mise_ver.trim().to_string();
+                    let bin_path = bp_dir.join("mise/bin/mise");
+                    let existing_ver = snap
+                        .layer_tomls
+                        .get("mise.toml")
+                        .and_then(|l| l.metadata.get("mise_cli"))
+                        .and_then(toml::Value::as_str);
+                    if existing_ver == Some(mise_ver.as_str()) && bin_path.is_file() {
+                        reused.insert("mise".to_string());
+                    } else {
+                        let layer_dir = bp_dir.join("mise");
+                        if layer_dir.exists() {
+                            fs::remove_dir_all(&layer_dir).unwrap();
+                        }
+                        fs::create_dir_all(layer_dir.join("bin")).unwrap();
+                        fs::write(&bin_path, format!("#!/bin/sh\necho mise-{mise_ver}\n")).unwrap();
+                        fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).unwrap();
+                    }
+                    fs::write(
+                        bp_dir.join("mise.toml"),
+                        format!(
+                            "[types]\nbuild = true\ncache = true\nlaunch = false\n\n[metadata]\nmise_cli = \"{mise_ver}\"\ndaypack_share = true\n"
+                        ),
+                    )
+                    .unwrap();
+                }
+
+                // Optional `tool-rust` shared cache+build+launch layer.
+                if let Ok(rust_ver) = fs::read_to_string(workspace_dir.join(".rust-spec")) {
+                    let rust_ver = rust_ver.trim().to_string();
+                    let target = fs::read_to_string(workspace_dir.join(".rust-target"))
+                        .ok()
+                        .map(|s| s.trim().to_string());
+                    let comps: Option<Vec<String>> =
+                        fs::read_to_string(workspace_dir.join(".rust-components"))
+                            .ok()
+                            .map(|raw| {
+                                raw.lines()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(str::to_string)
+                                    .collect()
+                            });
+
+                    let mut expected_meta = toml::Table::new();
+                    expected_meta.insert("version".into(), toml::Value::String(rust_ver.clone()));
+                    if let Some(t) = &target {
+                        expected_meta.insert("target".into(), toml::Value::String(t.clone()));
+                    }
+                    if let Some(cs) = &comps {
+                        expected_meta.insert(
+                            "components".into(),
+                            toml::Value::Array(
+                                cs.iter().cloned().map(toml::Value::String).collect(),
+                            ),
+                        );
+                    }
+
+                    let existing_matches =
+                        snap.layer_tomls.get("tool-rust.toml").is_some_and(|l| {
+                            let stripped: toml::Table = l
+                                .metadata
+                                .iter()
+                                .filter(|(k, _)| !k.starts_with("daypack_"))
+                                .map(|(k, v)| (k.clone(), v.clone()))
+                                .collect();
+                            stripped == expected_meta
+                        });
+
+                    let bin_path = bp_dir.join("tool-rust/bin/rustc");
+                    if existing_matches && bin_path.is_file() {
+                        reused.insert("tool-rust".to_string());
+                    } else {
+                        let layer_dir = bp_dir.join("tool-rust");
+                        if layer_dir.exists() {
+                            fs::remove_dir_all(&layer_dir).unwrap();
+                        }
+                        fs::create_dir_all(layer_dir.join("bin")).unwrap();
+                        fs::write(&bin_path, format!("#!/bin/sh\necho rustc-{rust_ver}\n"))
+                            .unwrap();
+                        fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).unwrap();
+                        fs::write(
+                            bp_dir.join("tool-rust.sbom.cdx.json"),
+                            format!("{{\"rust\":\"{rust_ver}\"}}"),
+                        )
+                        .unwrap();
+                    }
+
+                    if let Ok(payload) = fs::read_to_string(workspace_dir.join(".mutate-rust")) {
+                        fs::write(&bin_path, payload).unwrap();
+                    }
+                    if workspace_dir.join(".chmod-rust").exists() {
+                        fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o700)).unwrap();
+                    }
+                    if workspace_dir.join(".delete-rust-dir").exists() {
+                        fs::remove_dir_all(bp_dir.join("tool-rust")).unwrap();
+                    }
+
+                    expected_meta.insert("daypack_share".into(), toml::Value::Boolean(true));
+                    if workspace_dir.join(".rust-daypack-notes").exists() {
+                        expected_meta.insert(
+                            "daypack_notes".into(),
+                            toml::Value::String("ignored-by-exact-match".into()),
+                        );
+                    }
+                    let mut out_toml = toml::Table::new();
+                    let mut types_tbl = toml::Table::new();
+                    types_tbl.insert("build".into(), toml::Value::Boolean(true));
+                    types_tbl.insert("cache".into(), toml::Value::Boolean(true));
+                    types_tbl.insert("launch".into(), toml::Value::Boolean(true));
+                    out_toml.insert("types".into(), toml::Value::Table(types_tbl));
+                    out_toml.insert("metadata".into(), toml::Value::Table(expected_meta));
+                    fs::write(
+                        bp_dir.join("tool-rust.toml"),
+                        toml::to_string_pretty(&out_toml).unwrap(),
+                    )
+                    .unwrap();
+                }
+
+                // Optional `tool-python` shared cache+build+launch layer.
+                if let Ok(py_ver) = fs::read_to_string(workspace_dir.join(".python-spec")) {
+                    let py_ver = py_ver.trim().to_string();
+                    let bin_path = bp_dir.join("tool-python/bin/python");
+                    let existing_ver = snap
+                        .layer_tomls
+                        .get("tool-python.toml")
+                        .and_then(|l| l.metadata.get("version"))
+                        .and_then(toml::Value::as_str);
+                    if existing_ver == Some(py_ver.as_str()) && bin_path.is_file() {
+                        reused.insert("tool-python".to_string());
+                    } else {
+                        let layer_dir = bp_dir.join("tool-python");
+                        if layer_dir.exists() {
+                            fs::remove_dir_all(&layer_dir).unwrap();
+                        }
+                        fs::create_dir_all(layer_dir.join("bin")).unwrap();
+                        fs::write(&bin_path, format!("#!/bin/sh\necho python-{py_ver}\n")).unwrap();
+                        fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o755)).unwrap();
+                    }
+                    fs::write(
+                        bp_dir.join("tool-python.toml"),
+                        format!(
+                            "[types]\nbuild = true\ncache = true\nlaunch = true\n\n[metadata]\nversion = \"{py_ver}\"\ndaypack_share = true\n"
+                        ),
+                    )
+                    .unwrap();
+                }
+
+                // Optional `ephemeral-shared` layer (build=true, cache=false, launch=true, daypack_share=true).
+                if workspace_dir.join(".ephemeral-build").exists() {
+                    let layer_dir = bp_dir.join("ephemeral-shared");
+                    fs::create_dir_all(layer_dir.join("bin")).unwrap();
+                    fs::write(layer_dir.join("bin/eph"), "#!/bin/sh\necho eph\n").unwrap();
+                    fs::write(
+                        bp_dir.join("ephemeral-shared.toml"),
+                        "[types]\nbuild = true\ncache = false\nlaunch = true\n\n[metadata]\nversion = \"1.0\"\ndaypack_share = true\n",
+                    )
+                    .unwrap();
+                }
+
+                self.state().builder_reused_layers.push(reused);
+            }
         }
 
         // Write standard /layers/config/metadata.toml as lifecycle builder does.
@@ -395,7 +618,14 @@ impl ContainerRuntime for FakeRuntime {
                 // Phase 2: detect
                 self.simulate_detect(&layers_dir, &workspace_dir);
                 // Phase 3: real in-process creator::restore_layers
-                creator::restore_layers(&layers_dir, cache_dir.as_deref())?;
+                let hydration = creator::restore_layers(&layers_dir, cache_dir.as_deref())?;
+                if !hydration.entries.is_empty() {
+                    return Ok(ContainerOutput {
+                        exit_code: HYDRATION_EXIT_CODE,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    });
+                }
                 // Phase 4: build
                 self.simulate_build(&layers_dir, &workspace_dir);
 
@@ -448,7 +678,14 @@ impl ContainerRuntime for FakeRuntime {
                 self.state().cache_shared_layers_raw.push(raw_shared_layers);
 
                 self.simulate_detect(&layers_dir, &workspace_dir);
-                creator::restore_layers(&layers_dir, cache_dir.as_deref())?;
+                let hydration = creator::restore_layers(&layers_dir, cache_dir.as_deref())?;
+                if !hydration.entries.is_empty() {
+                    return Ok(ContainerOutput {
+                        exit_code: HYDRATION_EXIT_CODE,
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    });
+                }
                 self.simulate_build(&layers_dir, &workspace_dir);
 
                 Ok(ContainerOutput {
@@ -548,7 +785,7 @@ fn assert_send_sync_static<T: Send + Sync + 'static>() {}
 // INV-1: Send + Sync & Typed Error Propagation
 // ---------------------------------------------------------------------------
 
-// Checks INV-1: Public types (including 013 creator-mode, resolved-creator, and phased timings) are Send + Sync + 'static; invalid TOML and missing buildpack dirs return typed DaypackError without panicking; ContainerFailed omits trailing `: ` when stderr is empty.
+// Checks INV-1: Public types (including 013 creator-mode/resolved-creator/phased timings and 015 cache-index/hydration/clone types) are Send + Sync + 'static; invalid TOML and missing buildpack dirs return typed DaypackError without panicking; ContainerFailed omits trailing `: ` when stderr is empty.
 #[test]
 fn test_inv1_send_sync_and_typed_errors() {
     assert_send_sync_static::<DaypackError>();
@@ -567,7 +804,14 @@ fn test_inv1_send_sync_and_typed_errors() {
     assert_send_sync_static::<ShareMode>();
     assert_send_sync_static::<SharedLayer>();
     assert_send_sync_static::<SharedLayersToml>();
+    assert_send_sync_static::<SharedLayerEntry>();
     assert_send_sync_static::<CreatorLiteOptions>();
+    assert_send_sync_static::<CreatorLiteOutcome>();
+    assert_send_sync_static::<HydrationRequest>();
+    assert_send_sync_static::<HydrationRequestEntry>();
+    assert_send_sync_static::<CacheIndex>();
+    assert_send_sync_static::<CacheIndexEntry>();
+    assert_send_sync_static::<CloneOutcome>();
     assert_send_sync_static::<AnalyzedToml>();
     assert_send_sync_static::<AnalyzedLayersMetadata>();
     assert_send_sync_static::<ContainerSpec>();
@@ -1837,4 +2081,868 @@ fn test_inv11_elf_preflight_and_strict_non_linux_default() {
         );
         assert!(rt.state().run_specs.is_empty());
     }
+}
+
+// ---------------------------------------------------------------------------
+// INV-12: Cross-Project `cache = true, build = true` Sharing & Adaptive Containers
+// ---------------------------------------------------------------------------
+
+// Checks INV-12: A build=true, cache=true, launch=true, daypack_share=true layer promotes to shared/ while keeping local /layers intact; warm builds stay 1 container (CreatorLite); Project 2 first build uses 2 containers (CreatorLiteHydrated) and sees writable hydrated dir on disk with zero reinstall; Project 2 warm build returns to 1 container; --no-creator hydrates inline in 2 containers.
+#[test]
+fn test_inv12_cross_project_cached_build_layer_sharing_and_adaptive_containers() {
+    let repo_a = TempDir::new("inv12-repo-a");
+    let repo_b = TempDir::new("inv12-repo-b");
+    let repo_c = TempDir::new("inv12-repo-c");
+    let data = TempDir::new("inv12-data");
+    let bp = TempDir::new("inv12-bp");
+    let bins = TempDir::new("inv12-bins");
+    write_fixture_buildpack(bp.path(), "hone/mise", "0.1.0");
+    let fake_elf = write_fake_elf(bins.path(), "daypack");
+
+    fs::write(repo_a.path().join(".rust-spec"), "1.85.0\n").unwrap();
+    fs::write(repo_b.path().join(".rust-spec"), "1.85.0\n").unwrap();
+    fs::write(repo_c.path().join(".rust-spec"), "1.85.0\n").unwrap();
+
+    let rt = FakeRuntime::new(FakeScenario::SharedCacheToolchain);
+    let store = Store::new(data.path());
+    let daypack = Daypack::new(store.clone(), rt.clone());
+
+    let build_opts = |ws: &Path, creator_mode: CreatorMode| BuildOptions {
+        workspace: ws.to_path_buf(),
+        overrides: CliBuildOverrides {
+            buildpacks: vec![bp.path().display().to_string()],
+            ..Default::default()
+        },
+        share_mode: ShareMode::Bind,
+        quiet: true,
+        creator_mode,
+    };
+
+    // 1. Repo A cold build: 1 container (CreatorLite), promotes to shared/ while keeping local dir intact.
+    let rep_a1 = daypack
+        .build(&build_opts(
+            repo_a.path(),
+            CreatorMode::Binary(fake_elf.clone()),
+        ))
+        .expect("repo A cold build");
+    assert_eq!(rt.state().run_specs.len(), 1);
+    assert!(matches!(
+        rep_a1.timings.execution,
+        BuildPhaseTimings::CreatorLite(_)
+    ));
+    let rust_a1 = rep_a1
+        .layers
+        .iter()
+        .find(|l| l.layer == "tool-rust")
+        .expect("tool-rust reported");
+    assert!(rust_a1.launch);
+    assert_eq!(rust_a1.outcome, LayerOutcome::Built);
+    let shared_digest = match &rust_a1.backing {
+        LayerBacking::Bind { digest, path } => {
+            assert!(path.starts_with(data.path().join("shared")));
+            assert!(path.join("bin/rustc").is_file());
+            digest.clone()
+        }
+        other => panic!("expected shared Bind backing, got {other:?}"),
+    };
+    let proj_a = store.project_paths(repo_a.path()).unwrap();
+    assert!(
+        proj_a
+            .layers_dir
+            .join("hone_mise/tool-rust/bin/rustc")
+            .is_file(),
+        "local cache=true layer must stay intact in projects/A/layers/ after promotion"
+    );
+
+    // 2. Repo A warm build: stays 1 container, reuses via lstat fast-path.
+    rt.clear_run_specs();
+    let rep_a2 = daypack
+        .build(&build_opts(
+            repo_a.path(),
+            CreatorMode::Binary(fake_elf.clone()),
+        ))
+        .expect("repo A warm build");
+    assert_eq!(rt.state().run_specs.len(), 1);
+    assert!(matches!(
+        rep_a2.timings.execution,
+        BuildPhaseTimings::CreatorLite(_)
+    ));
+    let rust_a2 = rep_a2
+        .layers
+        .iter()
+        .find(|l| l.layer == "tool-rust")
+        .unwrap();
+    assert_eq!(rust_a2.outcome, LayerOutcome::Reused);
+    assert!(
+        rt.state()
+            .builder_reused_layers
+            .last()
+            .unwrap()
+            .contains("tool-rust")
+    );
+
+    // 3. Repo B first build: 2 containers (CreatorLiteHydrated), zero reinstall, Reused on export.
+    rt.clear_run_specs();
+    let rep_b1 = daypack
+        .build(&build_opts(
+            repo_b.path(),
+            CreatorMode::Binary(fake_elf.clone()),
+        ))
+        .expect("repo B cold hydrated build");
+    assert_eq!(
+        rt.state().run_specs.len(),
+        2,
+        "Repo B first cross-project cache hydration must run creator-lite then builder"
+    );
+    assert_eq!(
+        rt.state().run_specs[1].entrypoint.as_deref(),
+        Some("/cnb/lifecycle/builder")
+    );
+    assert!(matches!(
+        rep_b1.timings.execution,
+        BuildPhaseTimings::CreatorLiteHydrated { .. }
+    ));
+    assert!(
+        rt.state()
+            .builder_reused_layers
+            .last()
+            .unwrap()
+            .contains("tool-rust"),
+        "Repo B buildpack must see hydrated tool-rust/bin/rustc on disk and skip reinstall"
+    );
+    let rust_b1 = rep_b1
+        .layers
+        .iter()
+        .find(|l| l.layer == "tool-rust")
+        .unwrap();
+    assert_eq!(rust_b1.outcome, LayerOutcome::Reused);
+    assert_eq!(rust_b1.backing, rust_a1.backing);
+    // Verify SBOM was hydrated alongside tool-rust.
+    let snap_b1 = rt.state().builder_snapshots.last().unwrap().clone();
+    assert!(
+        snap_b1
+            .sbom_contents
+            .contains_key("tool-rust.sbom.cdx.json")
+    );
+
+    // 4. Repo B warm build #2: drops back to 1 container.
+    rt.clear_run_specs();
+    let rep_b2 = daypack
+        .build(&build_opts(
+            repo_b.path(),
+            CreatorMode::Binary(fake_elf.clone()),
+        ))
+        .expect("repo B warm build");
+    assert_eq!(rt.state().run_specs.len(), 1);
+    assert!(matches!(
+        rep_b2.timings.execution,
+        BuildPhaseTimings::CreatorLite(_)
+    ));
+    assert_eq!(
+        rep_b2
+            .layers
+            .iter()
+            .find(|l| l.layer == "tool-rust")
+            .unwrap()
+            .outcome,
+        LayerOutcome::Reused
+    );
+
+    // 5. Repo C with --no-creator: inline host hydration in 2 containers (detector -> builder).
+    rt.clear_run_specs();
+    let rep_c1 = daypack
+        .build(&build_opts(repo_c.path(), CreatorMode::Disabled))
+        .expect("repo C --no-creator hydrated build");
+    assert_eq!(rt.state().run_specs.len(), 2);
+    assert_eq!(
+        rt.state().run_specs[0].entrypoint.as_deref(),
+        Some("/cnb/lifecycle/detector")
+    );
+    assert_eq!(
+        rt.state().run_specs[1].entrypoint.as_deref(),
+        Some("/cnb/lifecycle/builder")
+    );
+    assert!(matches!(
+        rep_c1.timings.execution,
+        BuildPhaseTimings::Phased { .. }
+    ));
+    assert!(
+        rt.state()
+            .builder_reused_layers
+            .last()
+            .unwrap()
+            .contains("tool-rust")
+    );
+    let rust_c1 = rep_c1
+        .layers
+        .iter()
+        .find(|l| l.layer == "tool-rust")
+        .unwrap();
+    assert_eq!(rust_c1.outcome, LayerOutcome::Reused);
+    assert!(matches!(
+        &rust_c1.backing,
+        LayerBacking::Bind { digest, .. } if digest == &shared_digest
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// INV-13: `launch = false` Build-Only Shared Cache Promotion & Hydration
+// ---------------------------------------------------------------------------
+
+// Checks INV-13: A build=true, cache=true, launch=false, daypack_share=true layer is promoted to shared/, hydrated across projects during bin/build, indexed in cache-index.toml, reported with launch=false, and never added to manifest.toml or mounted at launch.
+#[test]
+fn test_inv13_launch_false_shared_cache_layer_promotion_and_hydration() {
+    let repo_a = TempDir::new("inv13-repo-a");
+    let repo_b = TempDir::new("inv13-repo-b");
+    let data = TempDir::new("inv13-data");
+    let bp = TempDir::new("inv13-bp");
+    let bins = TempDir::new("inv13-bins");
+    write_fixture_buildpack(bp.path(), "hone/mise", "0.1.0");
+    let fake_elf = write_fake_elf(bins.path(), "daypack");
+
+    for ws in [repo_a.path(), repo_b.path()] {
+        fs::write(ws.join(".mise-cli"), "2026.12.0\n").unwrap();
+        fs::write(ws.join(".rust-spec"), "1.85.0\n").unwrap();
+    }
+
+    let rt = FakeRuntime::new(FakeScenario::SharedCacheToolchain);
+    let store = Store::new(data.path());
+    let daypack = Daypack::new(store.clone(), rt.clone());
+
+    let opts = |ws: &Path| BuildOptions {
+        workspace: ws.to_path_buf(),
+        overrides: CliBuildOverrides {
+            buildpacks: vec![bp.path().display().to_string()],
+            ..Default::default()
+        },
+        share_mode: ShareMode::Bind,
+        quiet: true,
+        creator_mode: CreatorMode::Binary(fake_elf.clone()),
+    };
+
+    let rep_a = daypack.build(&opts(repo_a.path())).expect("repo A build");
+    let mise_a = rep_a
+        .layers
+        .iter()
+        .find(|l| l.layer == "mise")
+        .expect("launch=false shared cache layer must appear in BuildReport.layers");
+    assert!(!mise_a.launch);
+    assert_eq!(mise_a.outcome, LayerOutcome::Built);
+    assert!(
+        matches!(&mise_a.backing, LayerBacking::Bind { path, .. } if path.join("bin/mise").is_file())
+    );
+    assert!(
+        !rep_a.manifest.layers.iter().any(|m| m.layer == "mise"),
+        "launch=false layer must never appear in manifest.toml"
+    );
+
+    let proj_a = store.project_paths(repo_a.path()).unwrap();
+    let idx_a = store.load_cache_index(&proj_a).unwrap();
+    assert!(idx_a.entries.iter().any(|e| e.layer == "mise"));
+
+    // Repo B hydrates `mise` and `tool-rust` without reinstalling either.
+    let rep_b = daypack.build(&opts(repo_b.path())).expect("repo B build");
+    let reused_b = rt.state().builder_reused_layers.last().unwrap().clone();
+    assert!(reused_b.contains("mise"));
+    assert!(reused_b.contains("tool-rust"));
+    let mise_b = rep_b.layers.iter().find(|l| l.layer == "mise").unwrap();
+    assert!(!mise_b.launch);
+    assert_eq!(mise_b.outcome, LayerOutcome::Reused);
+    assert!(!rep_b.manifest.layers.iter().any(|m| m.layer == "mise"));
+
+    // Launch Repo B: verify `mise` is NEVER mounted into `/cnb/lifecycle/launcher`.
+    rt.clear_run_specs();
+    daypack
+        .exec(
+            repo_b.path(),
+            &["rustc".to_string(), "--version".to_string()],
+            ContainerStdio::Capture,
+        )
+        .expect("launch exec");
+    let launch_spec = &rt.state().run_specs[0];
+    assert!(
+        !launch_spec
+            .mounts
+            .iter()
+            .any(|m| m.destination == Path::new("/layers/hone_mise/mise")),
+        "launch=false shared cache layer must never be mounted at launch"
+    );
+    assert!(
+        launch_spec
+            .mounts
+            .iter()
+            .any(|m| m.destination == Path::new("/layers/hone_mise/tool-rust") && m.read_only),
+        "launch=true shared cache layer must be mounted RO at launch"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// INV-14: Strict Exact Match Contract (M1)
+// ---------------------------------------------------------------------------
+
+// Checks INV-14: Cross-project shared/ selection requires strict exact equality on [metadata] minus daypack_* keys; rejects partial matches (wrong target), extra unrequested keys (components), and unrelated layers (no cross-repo bleed); version switches supersede non-matching local cached layers.
+#[test]
+fn test_inv14_strict_exact_match_rejects_partial_extra_keys_and_bleed() {
+    let repo_a = TempDir::new("inv14-repo-a");
+    let repo_b = TempDir::new("inv14-repo-b");
+    let repo_c = TempDir::new("inv14-repo-c");
+    let repo_d = TempDir::new("inv14-repo-d");
+    let repo_e = TempDir::new("inv14-repo-e");
+    let data = TempDir::new("inv14-data");
+    let bp = TempDir::new("inv14-bp");
+    let bins = TempDir::new("inv14-bins");
+    write_fixture_buildpack(bp.path(), "hone/mise", "0.1.0");
+    let fake_elf = write_fake_elf(bins.path(), "daypack");
+
+    // Repo A: tool-rust with version + target + components + ignored daypack_notes, plus tool-python.
+    fs::write(repo_a.path().join(".rust-spec"), "1.85.0\n").unwrap();
+    fs::write(repo_a.path().join(".rust-target"), "x86_64\n").unwrap();
+    fs::write(repo_a.path().join(".rust-components"), "clippy\nrustfmt\n").unwrap();
+    fs::write(repo_a.path().join(".rust-daypack-notes"), "1").unwrap();
+    fs::write(repo_a.path().join(".python-spec"), "3.12.8\n").unwrap();
+
+    let rt = FakeRuntime::new(FakeScenario::SharedCacheToolchain);
+    let store = Store::new(data.path());
+    let daypack = Daypack::new(store.clone(), rt.clone());
+
+    let opts = |ws: &Path| BuildOptions {
+        workspace: ws.to_path_buf(),
+        overrides: CliBuildOverrides {
+            buildpacks: vec![bp.path().display().to_string()],
+            ..Default::default()
+        },
+        share_mode: ShareMode::Bind,
+        quiet: true,
+        creator_mode: CreatorMode::Binary(fake_elf.clone()),
+    };
+
+    daypack.build(&opts(repo_a.path())).expect("repo A build");
+
+    // Repo B: asks ONLY for python 3.12.8 -> must hydrate ONLY tool-python (NO tool-rust bleed!).
+    fs::write(repo_b.path().join(".python-spec"), "3.12.8\n").unwrap();
+    daypack.build(&opts(repo_b.path())).expect("repo B build");
+    let proj_b = store.project_paths(repo_b.path()).unwrap();
+    assert!(
+        proj_b
+            .layers_dir
+            .join("hone_mise/tool-python/bin/python")
+            .is_file()
+    );
+    assert!(
+        !proj_b.layers_dir.join("hone_mise/tool-rust").exists(),
+        "unrelated tool-rust must never bleed into python-only Repo B"
+    );
+    assert!(
+        !proj_b.layers_dir.join("hone_mise/tool-rust.toml").exists(),
+        "unrelated tool-rust.toml must never bleed into python-only Repo B"
+    );
+
+    // Repo C: asks for rust 1.85.0 with target=aarch64 (partial match) -> MUST NOT hydrate (1 container).
+    fs::write(repo_c.path().join(".rust-spec"), "1.85.0\n").unwrap();
+    fs::write(repo_c.path().join(".rust-target"), "aarch64\n").unwrap();
+    rt.clear_run_specs();
+    let rep_c = daypack.build(&opts(repo_c.path())).expect("repo C build");
+    assert_eq!(
+        rt.state().run_specs.len(),
+        1,
+        "partial match (wrong target) must not trigger hydration"
+    );
+    assert_eq!(
+        rep_c
+            .layers
+            .iter()
+            .find(|l| l.layer == "tool-rust")
+            .unwrap()
+            .outcome,
+        LayerOutcome::Built
+    );
+
+    // Repo D: asks for rust 1.85.0 + target=x86_64 WITHOUT components -> Repo A has extra key
+    // `components = ["clippy", "rustfmt"]`, so M1 MUST reject it (1 container, built fresh).
+    fs::write(repo_d.path().join(".rust-spec"), "1.85.0\n").unwrap();
+    fs::write(repo_d.path().join(".rust-target"), "x86_64\n").unwrap();
+    rt.clear_run_specs();
+    let rep_d = daypack.build(&opts(repo_d.path())).expect("repo D build");
+    assert_eq!(
+        rt.state().run_specs.len(),
+        1,
+        "shared layer with extra unrequested `components` key must not hydrate into Repo D"
+    );
+    let rust_d_backing = rep_d
+        .layers
+        .iter()
+        .find(|l| l.layer == "tool-rust")
+        .unwrap()
+        .backing
+        .clone();
+
+    // Repo E: exact match for Repo A (ignoring `daypack_notes` & `daypack_share`) -> MUST hydrate!
+    fs::write(repo_e.path().join(".rust-spec"), "1.85.0\n").unwrap();
+    fs::write(repo_e.path().join(".rust-target"), "x86_64\n").unwrap();
+    fs::write(repo_e.path().join(".rust-components"), "clippy\nrustfmt\n").unwrap();
+    rt.clear_run_specs();
+    let rep_e1 = daypack.build(&opts(repo_e.path())).expect("repo E build 1");
+    assert_eq!(
+        rt.state().run_specs.len(),
+        2,
+        "exact match ignoring daypack_* keys must hydrate"
+    );
+    assert!(
+        rt.state()
+            .builder_reused_layers
+            .last()
+            .unwrap()
+            .contains("tool-rust")
+    );
+    assert_eq!(
+        rep_e1
+            .layers
+            .iter()
+            .find(|l| l.layer == "tool-rust")
+            .unwrap()
+            .outcome,
+        LayerOutcome::Reused
+    );
+
+    // Version/config switch in Repo E: drop `.rust-components` -> now matches Repo D's shared layer!
+    // Must supersede non-matching local cached layer via host hydration.
+    fs::remove_file(repo_e.path().join(".rust-components")).unwrap();
+    rt.clear_run_specs();
+    let rep_e2 = daypack
+        .build(&opts(repo_e.path()))
+        .expect("repo E switch build");
+    assert_eq!(
+        rt.state().run_specs.len(),
+        2,
+        "switching to a shared/ exact match must supersede stale local cached layer"
+    );
+    assert!(
+        rt.state()
+            .builder_reused_layers
+            .last()
+            .unwrap()
+            .contains("tool-rust")
+    );
+    let rust_e2 = rep_e2
+        .layers
+        .iter()
+        .find(|l| l.layer == "tool-rust")
+        .unwrap();
+    assert_eq!(rust_e2.outcome, LayerOutcome::Reused);
+    assert_eq!(rust_e2.backing, rust_d_backing);
+}
+
+// ---------------------------------------------------------------------------
+// INV-15: Tamper-Proof `lstat` Warm Export Fast-Path & Disposable `cache-index.toml`
+// ---------------------------------------------------------------------------
+
+// Checks INV-15: Unmodified warm exports reuse via host-only cache-index.toml while keeping manifest.toml strictly launch-only; file edits or chmod inside /layers invalidate lstat and promote a new immutable digest without mutating prior shared/; corrupt cache-index.toml recovers safely; daypack clean removes cache-index.toml.
+#[test]
+fn test_inv15_lstat_warm_export_tamper_detection_and_cache_index() {
+    let ws = TempDir::new("inv15-ws");
+    let data = TempDir::new("inv15-data");
+    let bp = TempDir::new("inv15-bp");
+    let bins = TempDir::new("inv15-bins");
+    write_fixture_buildpack(bp.path(), "hone/mise", "0.1.0");
+    let fake_elf = write_fake_elf(bins.path(), "daypack");
+
+    fs::write(ws.path().join(".rust-spec"), "1.85.0\n").unwrap();
+
+    let rt = FakeRuntime::new(FakeScenario::SharedCacheToolchain);
+    let store = Store::new(data.path());
+    let daypack = Daypack::new(store.clone(), rt.clone());
+
+    let opts = BuildOptions {
+        workspace: ws.path().to_path_buf(),
+        overrides: CliBuildOverrides {
+            buildpacks: vec![bp.path().display().to_string()],
+            ..Default::default()
+        },
+        share_mode: ShareMode::Bind,
+        quiet: true,
+        creator_mode: CreatorMode::Binary(fake_elf),
+    };
+
+    // 1. Initial build creates cache-index.toml and leaves manifest.toml purely launch-only.
+    let rep1 = daypack.build(&opts).expect("build 1");
+    let proj = store.project_paths(ws.path()).unwrap();
+    assert!(proj.cache_index_path.is_file());
+    let manifest_raw = fs::read_to_string(&proj.manifest_path).unwrap();
+    assert!(
+        !manifest_raw.contains("lstat_tree_hash") && !manifest_raw.contains("cache_index"),
+        "manifest.toml must stay strictly launch-only"
+    );
+    let (digest1, shared_path1) = match &rep1.layers[0].backing {
+        LayerBacking::Bind { digest, path } => (digest.clone(), path.clone()),
+        other => panic!("expected Bind backing, got {other:?}"),
+    };
+    let orig_bytes = fs::read(shared_path1.join("bin/rustc")).unwrap();
+
+    // 2. Warm untouched build -> Reused with identical digest.
+    let rep2 = daypack.build(&opts).expect("warm build");
+    assert_eq!(rep2.layers[0].outcome, LayerOutcome::Reused);
+    assert_eq!(rep2.layers[0].backing, rep1.layers[0].backing);
+
+    // 3. In-place file mutation without changing metadata -> lstat catches tamper, promotes new digest.
+    fs::write(
+        ws.path().join(".mutate-rust"),
+        "#!/bin/sh\necho tampered-rustc\n",
+    )
+    .unwrap();
+    let rep3 = daypack.build(&opts).expect("mutated build");
+    assert_eq!(rep3.layers[0].outcome, LayerOutcome::Built);
+    let digest3 = match &rep3.layers[0].backing {
+        LayerBacking::Bind { digest, .. } => digest.clone(),
+        other => panic!("expected Bind backing, got {other:?}"),
+    };
+    assert_ne!(digest3, digest1, "in-place edit must produce a new digest");
+    assert_eq!(
+        fs::read(shared_path1.join("bin/rustc")).unwrap(),
+        orig_bytes,
+        "prior immutable shared/ digest must remain completely untouched"
+    );
+    fs::remove_file(ws.path().join(".mutate-rust")).unwrap();
+
+    // 4. In-place chmod without changing content or metadata -> lstat catches mode/ctime tamper.
+    fs::write(ws.path().join(".chmod-rust"), "1").unwrap();
+    let rep4 = daypack.build(&opts).expect("chmod build");
+    assert_eq!(rep4.layers[0].outcome, LayerOutcome::Built);
+    let digest4 = match &rep4.layers[0].backing {
+        LayerBacking::Bind { digest, .. } => digest.clone(),
+        other => panic!("expected Bind backing, got {other:?}"),
+    };
+    assert_ne!(digest4, digest3, "chmod must produce a new digest");
+    fs::remove_file(ws.path().join(".chmod-rust")).unwrap();
+
+    // 5. Corrupt cache-index.toml -> next build degrades cleanly to full SHA-256 and repairs index.
+    fs::write(&proj.cache_index_path, "[[[ corrupt toml").unwrap();
+    let rep5 = daypack.build(&opts).expect("corrupt index recovery");
+    assert_eq!(
+        rep5.layers[0].backing, rep4.layers[0].backing,
+        "full SHA-256 fallback must deduplicate against existing shared/ digest"
+    );
+    let repaired = store.load_cache_index(&proj).unwrap();
+    assert_eq!(repaired.entries.len(), 1);
+    assert_eq!(repaired.entries[0].digest, digest4);
+
+    // 6. daypack clean (include_home = false) removes cache-index.toml while preserving home & shared.
+    daypack.clean(ws.path(), false).expect("clean project");
+    assert!(
+        !proj.cache_index_path.exists(),
+        "daypack clean must remove cache-index.toml"
+    );
+    assert!(shared_path1.join("bin/rustc").is_file());
+}
+
+// ---------------------------------------------------------------------------
+// INV-16: `--share-mode=image` Dual Artifact & `launch = false` Image Skip
+// ---------------------------------------------------------------------------
+
+// Checks INV-16: In ShareMode::Image, cache=true launch=true layers retain shared/.../content/ AND build OCI image.ref; cache=true launch=false layers retain content/ with 0 build_layer_image calls; Repo B hydrates both from content/ with 0 build_layer_image calls and mounts launch=true via Image backing.
+#[test]
+fn test_inv16_image_mode_retains_content_for_cache_and_skips_launch_false_image() {
+    let repo_a = TempDir::new("inv16-repo-a");
+    let repo_b = TempDir::new("inv16-repo-b");
+    let data = TempDir::new("inv16-data");
+    let bp = TempDir::new("inv16-bp");
+    let bins = TempDir::new("inv16-bins");
+    write_fixture_buildpack(bp.path(), "hone/mise", "0.1.0");
+    let fake_elf = write_fake_elf(bins.path(), "daypack");
+
+    for ws in [repo_a.path(), repo_b.path()] {
+        fs::write(ws.join(".mise-cli"), "2026.12.0\n").unwrap();
+        fs::write(ws.join(".rust-spec"), "1.85.0\n").unwrap();
+    }
+
+    let rt = FakeRuntime::new(FakeScenario::SharedCacheToolchain);
+    let daypack = Daypack::new(Store::new(data.path()), rt.clone());
+
+    let opts = |ws: &Path| BuildOptions {
+        workspace: ws.to_path_buf(),
+        overrides: CliBuildOverrides {
+            buildpacks: vec![bp.path().display().to_string()],
+            ..Default::default()
+        },
+        share_mode: ShareMode::Image,
+        quiet: true,
+        creator_mode: CreatorMode::Binary(fake_elf.clone()),
+    };
+
+    // Repo A cold build in Image mode: only tool-rust builds an OCI image (0 for launch=false mise).
+    let rep_a = daypack
+        .build(&opts(repo_a.path()))
+        .expect("repo A image build");
+    assert_eq!(
+        rt.state().built_images.len(),
+        1,
+        "only launch=true tool-rust should trigger build_layer_image (not launch=false mise)"
+    );
+    let rust_a = rep_a
+        .layers
+        .iter()
+        .find(|l| l.layer == "tool-rust")
+        .unwrap();
+    let rust_digest = match &rust_a.backing {
+        LayerBacking::Image { digest, .. } => digest.clone(),
+        other => panic!("expected Image backing for tool-rust, got {other:?}"),
+    };
+    let mise_a = rep_a.layers.iter().find(|l| l.layer == "mise").unwrap();
+    let mise_digest = match &mise_a.backing {
+        LayerBacking::Bind { digest, .. } => digest.clone(),
+        other => panic!("expected Bind/content backing for launch=false mise, got {other:?}"),
+    };
+
+    let rust_entry = data
+        .path()
+        .join("shared/hone_mise/tool-rust")
+        .join(&rust_digest);
+    assert!(rust_entry.join("content/bin/rustc").is_file());
+    assert!(rust_entry.join("image.ref").is_file());
+
+    let mise_entry = data.path().join("shared/hone_mise/mise").join(&mise_digest);
+    assert!(mise_entry.join("content/bin/mise").is_file());
+    assert!(
+        !mise_entry.join("image.ref").exists(),
+        "launch=false layer must not write image.ref"
+    );
+
+    // Repo B in Image mode: hydrates BOTH from shared/.../content/ with 0 new image builds!
+    let rep_b = daypack
+        .build(&opts(repo_b.path()))
+        .expect("repo B image build");
+    assert_eq!(
+        rt.state().built_images.len(),
+        1,
+        "Repo B reuse must perform 0 additional build_layer_image calls"
+    );
+    let reused_b = rt.state().builder_reused_layers.last().unwrap().clone();
+    assert!(reused_b.contains("mise"));
+    assert!(reused_b.contains("tool-rust"));
+    assert_eq!(
+        rep_b.manifest.layers.len(),
+        1,
+        "manifest.toml must contain only launch=true tool-rust"
+    );
+    assert!(matches!(
+        &rep_b.manifest.layers[0].backing,
+        LayerBacking::Image { digest, .. } if digest == &rust_digest
+    ));
+}
+
+// ---------------------------------------------------------------------------
+// INV-17: CNB 8-Row Compliance (`build=true, cache=false`) & Atomic Hydration
+// ---------------------------------------------------------------------------
+
+// Checks INV-17: build=true, cache=false layers are never promoted to shared/ or restored; cache=true layer missing its directory at export is never falsely marked Reused; failed Store::hydrate_shared_layer leaves neither <layer>.toml nor partial directory contents.
+#[test]
+fn test_inv17_cnb_eight_row_compliance_and_atomic_hydration() {
+    let repo_a = TempDir::new("inv17-repo-a");
+    let data = TempDir::new("inv17-data");
+    let bp = TempDir::new("inv17-bp");
+    let bins = TempDir::new("inv17-bins");
+    write_fixture_buildpack(bp.path(), "hone/mise", "0.1.0");
+    let fake_elf = write_fake_elf(bins.path(), "daypack");
+
+    // 1. build=true, cache=false, launch=true, daypack_share=true must stay project-local (not in shared/).
+    fs::write(repo_a.path().join(".ephemeral-build"), "1").unwrap();
+    let rt = FakeRuntime::new(FakeScenario::SharedCacheToolchain);
+    let store = Store::new(data.path());
+    let daypack = Daypack::new(store.clone(), rt.clone());
+
+    let opts = BuildOptions {
+        workspace: repo_a.path().to_path_buf(),
+        overrides: CliBuildOverrides {
+            buildpacks: vec![bp.path().display().to_string()],
+            ..Default::default()
+        },
+        share_mode: ShareMode::Bind,
+        quiet: true,
+        creator_mode: CreatorMode::Binary(fake_elf),
+    };
+
+    let rep1 = daypack.build(&opts).expect("ephemeral build");
+    let eph = rep1
+        .layers
+        .iter()
+        .find(|l| l.layer == "ephemeral-shared")
+        .expect("ephemeral launch layer present");
+    assert!(
+        matches!(eph.backing, LayerBacking::Local { .. }),
+        "build=true, cache=false layer must not be promoted to shared/"
+    );
+    assert!(
+        !data
+            .path()
+            .join("shared/hone_mise/ephemeral-shared")
+            .exists()
+    );
+
+    // 2. cache=true, launch=true layer whose directory is deleted during bin/build MUST fail loudly
+    //    (matching upstream lifecycle/phase/exporter.go:398), never falsely marked Reused.
+    fs::write(repo_a.path().join(".rust-spec"), "1.85.0\n").unwrap();
+    fs::write(repo_a.path().join(".delete-rust-dir"), "1").unwrap();
+    let missing_err = daypack
+        .build(&opts)
+        .expect_err("cache=true, launch=true with missing directory must fail export");
+    assert!(
+        matches!(missing_err, DaypackError::InvalidConfig(_)),
+        "expected InvalidConfig for missing cache=true launch=true dir, got {missing_err:?}"
+    );
+
+    // 3. Store::hydrate_shared_layer with missing source content_dir obeys spec/buildpack.md:348-350 ("both or neither").
+    let staging = TempDir::new("inv17-hydrate-fail");
+    let bp_dir = staging.path().join("hone_mise");
+    fs::create_dir_all(&bp_dir).unwrap();
+    let layer_toml: LayerToml = toml::from_str(
+        "[types]\nbuild = true\ncache = true\nlaunch = true\n\n[metadata]\nversion = \"1.85.0\"\n",
+    )
+    .unwrap();
+    let err = store
+        .hydrate_shared_layer(
+            &staging.path().join("does-not-exist"),
+            &bp_dir,
+            "tool-rust",
+            &layer_toml,
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(err, DaypackError::Io { .. }));
+    assert!(
+        !bp_dir.join("tool-rust.toml").exists(),
+        "failed hydration must not leave behind <layer>.toml"
+    );
+    assert!(
+        !bp_dir.join("tool-rust").exists(),
+        "failed hydration must not leave behind partial <layer>/"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// INV-18: `010` Security Boundary, Pure `/layers`, & Hydration Anti-Spoofing
+// ---------------------------------------------------------------------------
+
+// Checks INV-18: Neither creator-lite nor builder ever mounts shared/, exported/, or cache-index.toml; /layers contains zero hidden/non-CNB files; run_creator_lite returns Err if detector/builder exits 75; SharedLayersToml & SharedLayerEntry reject unknown fields.
+#[test]
+fn test_inv18_hydration_security_boundary_and_anti_spoofing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let repo_a = TempDir::new("inv18-repo-a");
+    let repo_b = TempDir::new("inv18-repo-b");
+    let data = TempDir::new("inv18-data");
+    let bp = TempDir::new("inv18-bp");
+    let bins = TempDir::new("inv18-bins");
+    write_fixture_buildpack(bp.path(), "hone/mise", "0.1.0");
+    let fake_elf = write_fake_elf(bins.path(), "daypack");
+
+    fs::write(repo_a.path().join(".rust-spec"), "1.85.0\n").unwrap();
+    fs::write(repo_b.path().join(".rust-spec"), "1.85.0\n").unwrap();
+
+    let rt = FakeRuntime::new(FakeScenario::SharedCacheToolchain);
+    let store = Store::new(data.path());
+    let daypack = Daypack::new(store.clone(), rt.clone());
+
+    let opts = |ws: &Path| BuildOptions {
+        workspace: ws.to_path_buf(),
+        overrides: CliBuildOverrides {
+            buildpacks: vec![bp.path().display().to_string()],
+            ..Default::default()
+        },
+        share_mode: ShareMode::Bind,
+        quiet: true,
+        creator_mode: CreatorMode::Binary(fake_elf.clone()),
+    };
+
+    daypack.build(&opts(repo_a.path())).expect("repo A build");
+    rt.clear_run_specs();
+    daypack
+        .build(&opts(repo_b.path()))
+        .expect("repo B hydrated build");
+
+    // 1. Neither container #1 (creator-lite) nor container #2 (builder) ever mounts shared/, exported/, or cache-index.toml.
+    let shared_root = data.path().join("shared");
+    let proj_b = store.project_paths(repo_b.path()).unwrap();
+    assert_eq!(rt.state().run_specs.len(), 2);
+    for spec in &rt.state().run_specs {
+        for mount in &spec.mounts {
+            if let MountKind::Bind { source } = &mount.kind {
+                assert!(
+                    !source.starts_with(&shared_root),
+                    "build container must never mount shared/: {source:?}"
+                );
+                assert!(
+                    !source.starts_with(&proj_b.exported_dir),
+                    "build container must never mount exported/: {source:?}"
+                );
+                assert_ne!(
+                    source, &proj_b.cache_index_path,
+                    "build container must never mount cache-index.toml"
+                );
+            }
+        }
+    }
+
+    // 2. Pure /layers: zero dotfiles / hidden files inside projects/B/layers/.
+    for entry in fs::read_dir(&proj_b.layers_dir).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().to_string();
+        assert!(
+            !name.starts_with('.'),
+            "unexpected hidden file in /layers: {name}"
+        );
+    }
+
+    // 3. Hostile builder exiting with HYDRATION_EXIT_CODE (75) must return Err(ContainerFailed), NEVER Ok(NeedsHydration).
+    let tmp = TempDir::new("inv18-spoof-75");
+    let layers = tmp.path().join("layers");
+    fs::create_dir_all(&layers).unwrap();
+    fs::write(
+        layers.join("analyzed.toml"),
+        "[run-image]\nimage = \"base\"\n[run-image.target]\nos = \"linux\"\narch = \"amd64\"\n",
+    )
+    .unwrap();
+    let detector = tmp.path().join("detector");
+    let hostile_builder = tmp.path().join("builder");
+    fs::write(
+        &detector,
+        format!(
+            "#!/bin/sh\nprintf '[[group]]\\nid = \"hone/mise\"\\nversion = \"0.1.0\"\\n' > \"{}/group.toml\"\n",
+            layers.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &hostile_builder,
+        format!("#!/bin/sh\nexit {HYDRATION_EXIT_CODE}\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&detector, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&hostile_builder, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let err = creator::run_creator_lite(&CreatorLiteOptions {
+        layers_dir: layers,
+        cache_dir: None,
+        detector_path: detector,
+        builder_path: hostile_builder,
+    })
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        DaypackError::ContainerFailed {
+            command,
+            exit_code: Some(code),
+            ..
+        } if command == "builder" && code == HYDRATION_EXIT_CODE
+    ));
+
+    // 4. SharedLayersToml and SharedLayerEntry reject unknown fields (deny_unknown_fields).
+    assert!(
+        toml::from_str::<SharedLayersToml>("unknown_top = true\n").is_err(),
+        "SharedLayersToml must reject unknown fields"
+    );
+    assert!(
+        toml::from_str::<SharedLayerEntry>(
+            "id = \"s0\"\nbuildpack = \"hone_mise\"\nname = \"tool-rust\"\nunknown_nested = 1\n"
+        )
+        .is_err(),
+        "SharedLayerEntry must reject unknown fields"
+    );
 }

@@ -11,3 +11,6 @@ serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 thiserror = "2"
 toml = "0.8"
+
+[dev-dependencies]
+proptest = "1"
