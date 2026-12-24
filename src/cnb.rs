@@ -31,7 +31,7 @@ pub fn validate_env_name(name: &str) -> Result<()> {
     }
     let mut components = Path::new(name).components();
     match (components.next(), components.next()) {
-        (Some(Component::Normal(_)), None) => Ok(()),
+        (Some(Component::Normal(part)), None) if part == std::ffi::OsStr::new(name) => Ok(()),
         _ => Err(DaypackError::InvalidConfig(format!(
             "env var name `{name}` must be a single filename component, not a path"
         ))),
@@ -637,6 +637,8 @@ mod tests {
             "../../.bashrc",
             "../escape",
             "foo/bar",
+            "FOO/",
+            "FOO/.",
             ".",
             "..",
             "FOO=BAR",

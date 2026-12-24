@@ -38,8 +38,11 @@ pub(crate) fn write_toml_atomic<T: Serialize>(path: &Path, value: &T) -> Result<
 }
 
 // Replaces `path` atomically against concurrent readers and process crashes using a unique
-// same-directory temp file + POSIX `rename(2)`. Intentionally omits `fsync` (local dev cache).
+// same-directory temp file (`O_CREAT | O_EXCL` so planted symlinks are never followed) +
+// POSIX `rename(2)`. Intentionally omits `fsync` (local dev cache).
 pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(io_err(parent))?;
     }
@@ -50,7 +53,20 @@ pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
         std::process::id()
     );
     let tmp_path = path.with_file_name(tmp_name);
-    fs::write(&tmp_path, bytes).map_err(io_err(&tmp_path))?;
+    let write_res = (|| -> io::Result<()> {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
+        file.write_all(bytes)
+    })();
+    if let Err(err) = write_res {
+        // Only remove if we created a regular file (never unlink a pre-existing target on AlreadyExists).
+        if err.kind() != io::ErrorKind::AlreadyExists {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        return Err(io_err(&tmp_path)(err));
+    }
     if let Err(err) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(io_err(path)(err));
@@ -228,4 +244,32 @@ pub(crate) fn remove_layer_sboms(dir: &Path, layer: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_write_refuses_planted_temp_symlink() {
+        let dir = std::env::temp_dir().join(format!("daypack-atomic-sym-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim");
+        fs::write(&victim, b"original").unwrap();
+
+        let target = dir.join("analyzed.toml");
+        let base_seq = ATOMIC_TMP_SEQ.load(Ordering::Relaxed);
+        let pid = std::process::id();
+        for seq in base_seq..base_seq + 8 {
+            let planted = dir.join(format!(".analyzed.toml.tmp.{pid}.{seq}"));
+            std::os::unix::fs::symlink(&victim, &planted).unwrap();
+        }
+
+        let err = atomic_write(&target, b"pwned").unwrap_err();
+        assert!(matches!(err, DaypackError::Io { .. }));
+        assert_eq!(fs::read(&victim).unwrap(), b"original");
+        assert!(!target.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
