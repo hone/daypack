@@ -27,8 +27,26 @@ pub const CONTAINER_CACHE_DIR: &str = "/cnb/daypack-cache";
 /// Filename of the shared-layer pool manifest written inside `CNB_CACHE_DIR`.
 pub const SHARED_LAYERS_FILENAME: &str = "shared-layers.toml";
 
+/// Exit code returned by `daypack creator-lite` when `restore_layers` selected one or more
+/// `cache = true` shared layers that must be CoW-hydrated on the host before launching `builder`.
+///
+/// Chosen outside all CNB lifecycle exit code ranges (`1-19`, `20-29`, `40-49`, `50-59`, `100`).
+pub const HYDRATION_EXIT_CODE: i32 = 75;
+
+/// Outcome returned by [`run_creator_lite`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreatorLiteOutcome {
+    /// `detector`, `restore_layers`, and `builder` all completed inside the single container.
+    Completed,
+    /// `detector` and `restore_layers` completed, recorded winning `cache = true` opaque handles
+    /// in standard `/layers/analyzed.toml`, and exited early so the host can CoW-hydrate them
+    /// before launching `/cnb/lifecycle/builder`.
+    NeedsHydration,
+}
+
 /// Multi-version shared-layer pool manifest written by host `analyze` into read-only `CNB_CACHE_DIR`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SharedLayersToml {
     /// Ordered list of eligible shared layers (most recent first per buildpack/layer).
     #[serde(default)]
@@ -37,19 +55,42 @@ pub struct SharedLayersToml {
 
 /// A single shared layer entry inside `CNB_CACHE_DIR/shared-layers.toml` (zero host paths).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SharedLayerEntry {
-    /// Opaque handle resolved back against the host's in-memory allowlist during `export`.
+    /// Opaque handle resolved back against the host's in-memory allowlist during hydration or `export`.
     pub id: String,
     /// Escaped CNB buildpack ID (e.g. `"hone_toy-jq"`).
     pub buildpack: String,
     /// Layer name (e.g. `"jq"`).
     pub name: String,
+    /// Whether this shared layer has `cache = true` and requires host-side directory hydration.
+    #[serde(default)]
+    pub cache: bool,
     /// Optional SBOM directory path relative to `CNB_CACHE_DIR` (e.g. `"sboms/s0"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sbom_dir: Option<String>,
     /// Free-form `[metadata]` table copied from `shared/<bp>/<layer>/<digest>/layer.toml`.
     #[serde(default, skip_serializing_if = "toml::Table::is_empty")]
     pub metadata: toml::Table,
+}
+
+/// Host hydration request returned in-memory by [`restore_layers`] (and mirrored as standard
+/// `cache = true` entries in `/layers/analyzed.toml` `[metadata.buildpacks]` with opaque `sha` IDs).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HydrationRequest {
+    /// Ordered list of `cache = true` shared layers to hydrate on the host.
+    pub entries: Vec<HydrationRequestEntry>,
+}
+
+/// A single opaque `cache = true` layer hydration item (zero host paths).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HydrationRequestEntry {
+    /// Escaped CNB buildpack ID (e.g. `"hone_mise"`).
+    pub buildpack: String,
+    /// Layer name (e.g. `"tool-rust"`).
+    pub layer: String,
+    /// Opaque allowlist handle copied from `SharedLayerEntry::id`.
+    pub id: String,
 }
 
 /// Configuration for [`run_creator_lite`].
@@ -88,43 +129,70 @@ enum SbomSource {
 struct StoredLayer {
     id: String,
     metadata: toml::Table,
+    cache: bool,
     sbom_source: Option<SbomSource>,
 }
 
-/// Executes the single-container `detect` → `restore` → `build` pipeline using unmodified
-/// `/cnb/lifecycle/detector` and `/cnb/lifecycle/builder` binaries.
-pub fn run_creator_lite(opts: &CreatorLiteOptions) -> Result<()> {
+impl StoredLayer {
+    fn to_analyzed_metadata(&self, cache: bool) -> AnalyzedLayerMetadata {
+        AnalyzedLayerMetadata {
+            sha: self.id.clone(),
+            metadata: self.metadata.clone(),
+            build: false,
+            launch: !cache,
+            cache,
+        }
+    }
+}
+
+/// Executes the `detect` → `restore` → (`builder` | early hydration exit) pipeline using
+/// unmodified `/cnb/lifecycle/detector` and `/cnb/lifecycle/builder` binaries.
+pub fn run_creator_lite(opts: &CreatorLiteOptions) -> Result<CreatorLiteOutcome> {
     run_phase_binary("detector", &opts.detector_path)?;
-    restore_layers(&opts.layers_dir, opts.cache_dir.as_deref())?;
+    let hydration = restore_layers(&opts.layers_dir, opts.cache_dir.as_deref())?;
+    if !hydration.entries.is_empty() {
+        return Ok(CreatorLiteOutcome::NeedsHydration);
+    }
     run_phase_binary("builder", &opts.builder_path)?;
-    Ok(())
+    Ok(CreatorLiteOutcome::Completed)
 }
 
 /// Executes CNB `restore` in-process against `layers_dir` (and optional read-only `cache_dir`),
 /// reading `group.toml`, `plan.toml`, `analyzed.toml`, and `shared-layers.toml`, cleaning layers per
-/// CNB 8-row rules, seeding `<layer>.toml` (minus `[types]`) + SBOMs, and updating `analyzed.toml`
-/// `[metadata.buildpacks]` with the winning opaque `sha` per restored layer.
-pub fn restore_layers(layers_dir: &Path, cache_dir: Option<&Path>) -> Result<()> {
-    // Step 1: Enforce spec/buildpack.md:280 cleanup (including SBOM files) on every buildpack dir.
+/// CNB 8-row rules, seeding `<layer>.toml` (minus `[types]`) + SBOMs, updating `analyzed.toml`
+/// `[metadata.buildpacks]` with the winning opaque `sha` per restored layer, and returning any
+/// `cache = true` shared layers requiring host-side CoW hydration.
+pub fn restore_layers(layers_dir: &Path, cache_dir: Option<&Path>) -> Result<HydrationRequest> {
+    // Step 1: Enforce spec/buildpack.md:280 cleanup (including SBOM files) on every buildpack dir,
+    // capturing kept local `cache = true` layer metadata for strict exact matching.
+    let mut local_cache_layers: BTreeMap<String, BTreeMap<String, toml::Table>> = BTreeMap::new();
     for entry in fsutil::sorted_dir_entries_if_exists(layers_dir)? {
         let bp_path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
-        if matches!(name.as_str(), "config" | "sbom") || !bp_path.is_dir() {
+        if matches!(name.as_str(), "config" | "sbom") {
             continue;
         }
-        clean_bp_layers_for_restore(&bp_path)?;
+        let meta = fs::symlink_metadata(&bp_path).map_err(fsutil::io_err(&bp_path))?;
+        let ft = meta.file_type();
+        if ft.is_symlink() || !ft.is_dir() {
+            continue;
+        }
+        let kept = clean_bp_layers_for_restore(&bp_path)?;
+        if !kept.is_empty() {
+            local_cache_layers.insert(name, kept);
+        }
     }
 
-    // Step 2: Load CNB group/plan/analyzed inputs and optional RO shared-layer pool.
-    let group: GroupToml = fsutil::read_toml(&layers_dir.join("group.toml"))?;
+    // Step 2: Load CNB group/plan/analyzed inputs (no symlink traversal) and optional RO shared-layer pool.
+    let group: GroupToml = fsutil::read_toml_no_follow(&layers_dir.join("group.toml"))?;
     let plan_path = layers_dir.join("plan.toml");
-    let plan: PlanToml = if plan_path.is_file() {
-        fsutil::read_toml(&plan_path)?
-    } else {
-        PlanToml::default()
+    let plan: PlanToml = match fs::symlink_metadata(&plan_path) {
+        Ok(_) => fsutil::read_toml_no_follow(&plan_path)?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => PlanToml::default(),
+        Err(err) => return Err(fsutil::io_err(&plan_path)(err)),
     };
     let analyzed_path = layers_dir.join("analyzed.toml");
-    let mut analyzed: AnalyzedToml = fsutil::read_toml(&analyzed_path)?;
+    let mut analyzed: AnalyzedToml = fsutil::read_toml_no_follow(&analyzed_path)?;
 
     let shared_pool: SharedLayersToml = match cache_dir {
         Some(dir) => {
@@ -138,52 +206,54 @@ pub fn restore_layers(layers_dir: &Path, cache_dir: Option<&Path>) -> Result<()>
         None => SharedLayersToml::default(),
     };
 
-    let sbom_launch_root = layers_dir.join("sbom").join("launch");
+    let sbom_dir = layers_dir.join("sbom");
+    fsutil::ensure_real_dir_or_missing(&sbom_dir)?;
+    let sbom_launch_root = sbom_dir.join("launch");
+    fsutil::ensure_real_dir_or_missing(&sbom_launch_root)?;
 
-    // Step 3: For each detected buildpack, merge prior-project layers (from analyzed.toml) first
-    // and shared-pool layers second, select best match against plan.toml, and restore metadata + SBOMs.
+    // Step 3: For each detected buildpack, resolve local/prior/shared candidates via strict exact
+    // matching (M1) against scoped plan.toml requirements.
     let mut restored_buildpacks: Vec<AnalyzedBuildpackMetadata> = Vec::new();
+    let mut hydration = HydrationRequest::default();
 
     for elem in &group.group {
         let escaped_bp = cnb::escape_buildpack_id(&elem.id);
+        fsutil::validate_single_component("buildpack id", &escaped_bp)?;
         let bp_dir = layers_dir.join(&escaped_bp);
+        fsutil::ensure_real_dir_or_missing(&bp_dir)?;
 
-        let by_layer = collect_stored_layers(
+        let bp_local_cache = local_cache_layers.get(&escaped_bp);
+        let collected = collect_stored_layers(
             &escaped_bp,
             analyzed.metadata.as_ref(),
             &shared_pool,
             &sbom_launch_root,
             cache_dir,
-        );
+        )?;
+
+        let reqs = plan_requirements_for_bp(&plan, &elem.id);
+        let actions =
+            select_bp_restore_actions(&reqs, bp_local_cache, &collected.prior, &collected.shared);
 
         let mut restored_bp_layers: BTreeMap<String, AnalyzedLayerMetadata> = BTreeMap::new();
-
-        for (layer_name, layers) in by_layer {
-            let toml_path = bp_dir.join(format!("{layer_name}.toml"));
-            if toml_path.exists() {
-                // Already occupied by a restored cache=true layer.
-                continue;
-            }
-            if let Some(best) = select_best_layer(&layers, &plan, &elem.id) {
-                fs::create_dir_all(&bp_dir).map_err(fsutil::io_err(&bp_dir))?;
-                let restored_toml = LayerToml {
-                    types: None,
-                    metadata: best.metadata.clone(),
-                };
-                fsutil::write_toml_atomic(&toml_path, &restored_toml)?;
-                if let Some(sbom_src) = &best.sbom_source {
-                    restore_layer_sboms(sbom_src, &bp_dir, &layer_name)?;
-                }
-                restored_bp_layers.insert(
+        for action in actions {
+            match action {
+                RestoreAction::RestoreMetadata {
                     layer_name,
-                    AnalyzedLayerMetadata {
-                        sha: best.id.clone(),
-                        metadata: best.metadata.clone(),
-                        build: false,
-                        launch: true,
-                        cache: false,
-                    },
-                );
+                    layer,
+                    remove_stale_local,
+                } => {
+                    restore_metadata_and_sboms(&bp_dir, &layer_name, layer, remove_stale_local)?;
+                    restored_bp_layers.insert(layer_name, layer.to_analyzed_metadata(false));
+                }
+                RestoreAction::RequestHydration { layer_name, layer } => {
+                    hydration.entries.push(HydrationRequestEntry {
+                        buildpack: escaped_bp.clone(),
+                        layer: layer_name.clone(),
+                        id: layer.id.clone(),
+                    });
+                    restored_bp_layers.insert(layer_name, layer.to_analyzed_metadata(true));
+                }
             }
         }
 
@@ -209,7 +279,7 @@ pub fn restore_layers(layers_dir: &Path, cache_dir: Option<&Path>) -> Result<()>
     };
     fsutil::write_toml_atomic(&analyzed_path, &analyzed)?;
 
-    Ok(())
+    Ok(hydration)
 }
 
 fn run_phase_binary(name: &str, binary_path: &Path) -> Result<()> {
@@ -230,16 +300,130 @@ fn run_phase_binary(name: &str, binary_path: &Path) -> Result<()> {
     Ok(())
 }
 
+enum RestoreAction<'a> {
+    RestoreMetadata {
+        layer_name: String,
+        layer: &'a StoredLayer,
+        remove_stale_local: bool,
+    },
+    RequestHydration {
+        layer_name: String,
+        layer: &'a StoredLayer,
+    },
+}
+
+fn select_bp_restore_actions<'a>(
+    reqs: &[(&str, &toml::Table)],
+    bp_local_cache: Option<&BTreeMap<String, toml::Table>>,
+    prior_layers: &'a BTreeMap<String, StoredLayer>,
+    shared_layers: &'a [(String, StoredLayer)],
+) -> Vec<RestoreAction<'a>> {
+    let mut layer_names: BTreeSet<String> = prior_layers.keys().cloned().collect();
+    if let Some(local) = bp_local_cache {
+        layer_names.extend(local.keys().cloned());
+    }
+
+    let mut satisfied_reqs: BTreeSet<usize> = BTreeSet::new();
+    let mut resolved_layers: BTreeSet<String> = BTreeSet::new();
+    let mut actions: Vec<RestoreAction<'a>> = Vec::new();
+
+    // Pass 1: resolve local `cache = true` and prior `analyzed.toml` exact matches first,
+    // recording every satisfied requirement index so renamed local layers prevent duplicate
+    // hydration of older `shared/` layers for the same requirement.
+    for layer_name in &layer_names {
+        let local_meta = bp_local_cache.and_then(|m| m.get(layer_name));
+        let prior = prior_layers.get(layer_name);
+
+        if let Some(meta) = local_meta {
+            let matched = matching_req_indices(meta, reqs, layer_name, None);
+            if !matched.is_empty() {
+                satisfied_reqs.extend(matched);
+                resolved_layers.insert(layer_name.clone());
+                continue;
+            }
+        }
+
+        if let Some(p) = prior {
+            let matched = matching_req_indices(&p.metadata, reqs, layer_name, None);
+            if !matched.is_empty() {
+                satisfied_reqs.extend(matched);
+                resolved_layers.insert(layer_name.clone());
+                actions.push(RestoreAction::RestoreMetadata {
+                    layer_name: layer_name.clone(),
+                    layer: p,
+                    remove_stale_local: local_meta.is_some(),
+                });
+            }
+        }
+    }
+
+    // Pass 2a: walk pre-filtered `shared_layers` in newest-first recency order so renamed
+    // layer names compete by recency rather than alphabetical order.
+    for (layer_name, matched) in shared_layers {
+        if resolved_layers.contains(layer_name) {
+            continue;
+        }
+        let indices =
+            matching_req_indices(&matched.metadata, reqs, layer_name, Some(&satisfied_reqs));
+        if indices.is_empty() {
+            continue;
+        }
+        satisfied_reqs.extend(indices);
+        resolved_layers.insert(layer_name.clone());
+        let local_meta = bp_local_cache.and_then(|m| m.get(layer_name));
+        if matched.cache {
+            actions.push(RestoreAction::RequestHydration {
+                layer_name: layer_name.clone(),
+                layer: matched,
+            });
+        } else {
+            actions.push(RestoreAction::RestoreMetadata {
+                layer_name: layer_name.clone(),
+                layer: matched,
+                remove_stale_local: local_meta.is_some(),
+            });
+        }
+    }
+
+    // Pass 2b: keep unresolved same-project local/prior layers per CNB semantics (zero bleed).
+    for layer_name in layer_names {
+        if resolved_layers.contains(&layer_name) {
+            continue;
+        }
+        if bp_local_cache.is_some_and(|m| m.contains_key(&layer_name)) {
+            continue;
+        }
+        if let Some(p) = prior_layers.get(&layer_name) {
+            actions.push(RestoreAction::RestoreMetadata {
+                layer_name,
+                layer: p,
+                remove_stale_local: false,
+            });
+        }
+    }
+
+    actions
+}
+
+struct CollectedStoredLayers {
+    prior: BTreeMap<String, StoredLayer>,
+    shared: Vec<(String, StoredLayer)>,
+}
+
 fn collect_stored_layers(
     escaped_bp: &str,
     analyzed_meta: Option<&AnalyzedLayersMetadata>,
     shared_pool: &SharedLayersToml,
     sbom_launch_root: &Path,
     cache_dir: Option<&Path>,
-) -> BTreeMap<String, Vec<StoredLayer>> {
-    let mut by_layer: BTreeMap<String, Vec<StoredLayer>> = BTreeMap::new();
+) -> Result<CollectedStoredLayers> {
+    let mut prior_layers: BTreeMap<String, StoredLayer> = BTreeMap::new();
+    let mut shared_layers: Vec<(String, StoredLayer)> = Vec::new();
+    let mut seen_shared: BTreeSet<(String, String)> = BTreeSet::new();
+    let bp_sbom_root = sbom_launch_root.join(escaped_bp);
+    fsutil::ensure_real_dir_or_missing(&bp_sbom_root)?;
 
-    // 1. Prior-project layers from standard analyzed.toml first (tie-breaker winner).
+    // 1. Prior-project launch-only layers from standard analyzed.toml.
     if let Some(meta) = analyzed_meta {
         for bp in &meta.buildpacks {
             if cnb::escape_buildpack_id(&bp.key) != escaped_bp {
@@ -249,44 +433,84 @@ fn collect_stored_layers(
                 if layer.sha.is_empty() {
                     continue;
                 }
-                let staging_dir = sbom_launch_root.join(escaped_bp).join(layer_name);
-                by_layer
-                    .entry(layer_name.clone())
-                    .or_default()
-                    .push(StoredLayer {
+                fsutil::validate_layer_name(layer_name)?;
+                let staging_dir = bp_sbom_root.join(layer_name);
+                fsutil::ensure_real_dir_or_missing(&staging_dir)?;
+                prior_layers.insert(
+                    layer_name.clone(),
+                    StoredLayer {
                         id: layer.sha.clone(),
                         metadata: layer.metadata.clone(),
+                        cache: layer.cache,
                         sbom_source: staging_dir
                             .is_dir()
                             .then_some(SbomSource::LaunchStaging(staging_dir)),
-                    });
+                    },
+                );
             }
         }
     }
 
-    // 2. Shared-pool layers from optional RO CNB_CACHE_DIR/shared-layers.toml second.
+    // 2. Shared-pool layers from optional RO CNB_CACHE_DIR/shared-layers.toml (newest first).
     for entry in &shared_pool.layers {
         if entry.buildpack != escaped_bp || entry.id.is_empty() {
             continue;
         }
-        let list = by_layer.entry(entry.name.clone()).or_default();
-        if list.iter().any(|existing| existing.id == entry.id) {
+        fsutil::validate_layer_name(&entry.name)?;
+        if !seen_shared.insert((entry.name.clone(), entry.id.clone())) {
             continue;
         }
         let sbom_source = resolve_safe_cache_sbom_dir(cache_dir, entry.sbom_dir.as_deref())
             .map(SbomSource::SharedCache);
-        list.push(StoredLayer {
-            id: entry.id.clone(),
-            metadata: entry.metadata.clone(),
-            sbom_source,
-        });
+        shared_layers.push((
+            entry.name.clone(),
+            StoredLayer {
+                id: entry.id.clone(),
+                metadata: entry.metadata.clone(),
+                cache: entry.cache,
+                sbom_source,
+            },
+        ));
     }
 
-    by_layer
+    Ok(CollectedStoredLayers {
+        prior: prior_layers,
+        shared: shared_layers,
+    })
+}
+
+fn restore_metadata_and_sboms(
+    bp_dir: &Path,
+    layer_name: &str,
+    layer: &StoredLayer,
+    remove_stale_local: bool,
+) -> Result<()> {
+    fsutil::ensure_real_dir_or_missing(bp_dir)?;
+    fs::create_dir_all(bp_dir).map_err(fsutil::io_err(bp_dir))?;
+    let toml_path = bp_dir.join(format!("{layer_name}.toml"));
+    if remove_stale_local {
+        fsutil::remove_entry_no_follow(&bp_dir.join(layer_name))?;
+        if toml_path.exists() {
+            fs::remove_file(&toml_path).map_err(fsutil::io_err(&toml_path))?;
+        }
+        fsutil::remove_layer_sboms(bp_dir, layer_name)?;
+    }
+    let restored_toml = LayerToml {
+        types: None,
+        metadata: layer.metadata.clone(),
+    };
+    fsutil::write_toml_atomic(&toml_path, &restored_toml)?;
+    if let Some(sbom_src) = &layer.sbom_source {
+        restore_layer_sboms(sbom_src, bp_dir, layer_name)?;
+    }
+    Ok(())
 }
 
 fn resolve_safe_cache_sbom_dir(cache_dir: Option<&Path>, rel: Option<&str>) -> Option<PathBuf> {
     let (base, rel_str) = (cache_dir?, rel?);
+    if rel_str.is_empty() {
+        return None;
+    }
     let rel_path = Path::new(rel_str);
     if rel_path.is_absolute()
         || rel_path
@@ -308,106 +532,122 @@ fn restore_layer_sboms(source: &SbomSource, bp_dir: &Path, layer_name: &str) -> 
 
 fn cleanup_sbom_launch_staging(layers_dir: &Path) -> Result<()> {
     let sbom_dir = layers_dir.join("sbom");
+    fsutil::ensure_real_dir_or_missing(&sbom_dir)?;
     let launch_dir = sbom_dir.join("launch");
-    if launch_dir.exists() {
-        fs::remove_dir_all(&launch_dir).map_err(fsutil::io_err(&launch_dir))?;
-    }
+    fsutil::remove_entry_no_follow(&launch_dir)?;
     if sbom_dir.is_dir() && fsutil::sorted_dir_entries_if_exists(&sbom_dir)?.is_empty() {
         fs::remove_dir(&sbom_dir).map_err(fsutil::io_err(&sbom_dir))?;
     }
     Ok(())
 }
 
-fn clean_bp_layers_for_restore(bp_dir: &Path) -> Result<()> {
-    let mut keep_cache_layers = BTreeSet::new();
+fn clean_bp_layers_for_restore(bp_dir: &Path) -> Result<BTreeMap<String, toml::Table>> {
+    fsutil::ensure_real_dir_or_missing(bp_dir)?;
+    let mut keep_cache_layers: BTreeMap<String, toml::Table> = BTreeMap::new();
 
     for entry in fsutil::sorted_dir_entries_if_exists(bp_dir)? {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
+        let meta = fs::symlink_metadata(&path).map_err(fsutil::io_err(&path))?;
+        let ft = meta.file_type();
 
-        if path.is_dir() && name.ends_with(".ignore") {
-            fs::remove_dir_all(&path).map_err(fsutil::io_err(&path))?;
+        if name.ends_with(".ignore") && (ft.is_symlink() || ft.is_dir()) {
+            fsutil::remove_entry_no_follow(&path)?;
             continue;
         }
 
-        if path.is_file()
+        if ft.is_file()
             && let Some(layer_name) = fsutil::layer_name_from_toml(&name)
         {
-            let layer_toml: LayerToml = fsutil::read_toml(&path)?;
-            if layer_toml.flags().cache {
-                // Keep directory and SBOMs in place, stripping [types] per spec/buildpack.md:314.
+            fsutil::validate_layer_name(layer_name)?;
+            let layer_toml: LayerToml = fsutil::read_toml_no_follow(&path)?;
+            let layer_dir = bp_dir.join(layer_name);
+            let has_real_dir = fs::symlink_metadata(&layer_dir)
+                .is_ok_and(|m| m.file_type().is_dir() && !m.file_type().is_symlink());
+            if layer_toml.flags().cache && has_real_dir {
+                // Keep real directory and SBOMs in place, stripping [types] per spec/buildpack.md:314.
                 fsutil::write_toml_atomic(&path, &layer_toml.without_types())?;
-                keep_cache_layers.insert(layer_name.to_string());
+                keep_cache_layers.insert(layer_name.to_string(), layer_toml.metadata);
             } else {
                 fs::remove_file(&path).map_err(fsutil::io_err(&path))?;
                 fsutil::remove_layer_sboms(bp_dir, layer_name)?;
-                let layer_dir = bp_dir.join(layer_name);
-                if layer_dir.exists() {
-                    fs::remove_dir_all(&layer_dir).map_err(fsutil::io_err(&layer_dir))?;
-                }
+                fsutil::remove_entry_no_follow(&layer_dir)?;
             }
         }
     }
 
-    // Remove leftover layer subdirectories and non-cached `<layer>.sbom.*` files.
+    // Remove leftover layer subdirectories/symlinks and non-cached `<layer>.sbom.*` files.
     for entry in fsutil::sorted_dir_entries_if_exists(bp_dir)? {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
-        if path.is_dir() {
-            if !keep_cache_layers.contains(&name) {
-                fs::remove_dir_all(&path).map_err(fsutil::io_err(&path))?;
+        let meta = fs::symlink_metadata(&path).map_err(fsutil::io_err(&path))?;
+        let ft = meta.file_type();
+        if ft.is_symlink() || ft.is_dir() {
+            if !keep_cache_layers.contains_key(&name) {
+                fsutil::remove_entry_no_follow(&path)?;
             }
-        } else if path.is_file()
+        } else if ft.is_file()
             && let Some((layer_name, _)) = name.split_once(".sbom.")
-            && !keep_cache_layers.contains(layer_name)
+            && !keep_cache_layers.contains_key(layer_name)
         {
             fs::remove_file(&path).map_err(fsutil::io_err(&path))?;
         }
     }
 
-    Ok(())
+    Ok(keep_cache_layers)
 }
 
-fn select_best_layer<'a>(
-    layers: &'a [StoredLayer],
-    plan: &PlanToml,
+fn target_provide_name<'a>(layer_meta: &'a toml::Table, layer_name: &'a str) -> &'a str {
+    cnb::layer_provides(layer_meta).unwrap_or(layer_name)
+}
+
+fn plan_requirements_for_bp<'a>(
+    plan: &'a PlanToml,
     bp_id: &str,
-) -> Option<&'a StoredLayer> {
-    if layers.is_empty() {
-        return None;
-    }
-
-    // Score each stored layer by matching key/value pairs in plan.toml entries scoped to `bp_id`
-    // (when `providers` is populated per Platform API; flat entries with empty `providers` match all).
-    // Strict `>` preserves ordering on ties (prior-project analyzed.toml first, then newest shared/).
-    let mut best_idx = 0usize;
-    let mut best_score = 0usize;
-    for (idx, layer) in layers.iter().enumerate() {
-        let mut score = 0usize;
-        for entry in &plan.entries {
-            if !entry.providers.is_empty() && !entry.providers.iter().any(|p| p.id == bp_id) {
-                continue;
-            }
-            for (k, v) in &entry.metadata {
-                if layer.metadata.get(k) == Some(v) {
-                    score += 1;
-                }
-            }
+) -> Vec<(&'a str, &'a toml::Table)> {
+    let mut reqs: Vec<(&'a str, &'a toml::Table)> = Vec::new();
+    for entry in &plan.entries {
+        if !entry.providers.is_empty() && !entry.providers.iter().any(|p| p.id == bp_id) {
+            continue;
+        }
+        if !entry.requires.is_empty() {
             for req in &entry.requires {
-                for (k, v) in &req.metadata {
-                    if layer.metadata.get(k) == Some(v) {
-                        score += 1;
-                    }
-                }
+                reqs.push((req.name.as_str(), &req.metadata));
             }
-        }
-        if score > best_score {
-            best_score = score;
-            best_idx = idx;
+        } else if !entry.name.is_empty() || !entry.metadata.is_empty() {
+            reqs.push((entry.name.as_str(), &entry.metadata));
         }
     }
+    reqs
+}
 
-    layers.get(best_idx)
+fn metadata_matches_exact(
+    layer_meta: &toml::Table,
+    req_name: &str,
+    req_meta: &toml::Table,
+    layer_name: &str,
+) -> bool {
+    if req_name != target_provide_name(layer_meta, layer_name) {
+        return false;
+    }
+    let identity = cnb::strip_daypack_keys(layer_meta);
+    identity == *req_meta
+}
+
+fn matching_req_indices(
+    layer_meta: &toml::Table,
+    reqs: &[(&str, &toml::Table)],
+    layer_name: &str,
+    skip: Option<&BTreeSet<usize>>,
+) -> Vec<usize> {
+    reqs.iter()
+        .enumerate()
+        .filter(|(idx, (req_name, req_meta))| {
+            skip.is_none_or(|s| !s.contains(idx))
+                && metadata_matches_exact(layer_meta, req_name, req_meta, layer_name)
+        })
+        .map(|(idx, _)| idx)
+        .collect()
 }
 
 #[cfg(test)]
@@ -417,6 +657,14 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use crate::cnb::{AnalyzedRunImage, PlanEntry, PlanProvider, PlanRequire, TargetData};
+
+    fn matches_any_req(
+        layer_meta: &toml::Table,
+        reqs: &[(&str, &toml::Table)],
+        layer_name: &str,
+    ) -> bool {
+        !matching_req_indices(layer_meta, reqs, layer_name, None).is_empty()
+    }
 
     static CREATOR_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -440,7 +688,7 @@ mod tests {
 
     impl Drop for TestTempDir {
         fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            let _ = fsutil::remove_dir_all_writable(&self.0);
         }
     }
 
@@ -515,6 +763,7 @@ mod tests {
                 id: "s0".to_string(),
                 buildpack: "hone_toy-jq".to_string(),
                 name: "jq".to_string(),
+                cache: false,
                 sbom_dir: Some("sboms/s0".to_string()),
                 metadata: version_table("1.7.1"),
             }],
@@ -564,18 +813,7 @@ mod tests {
     }
 
     #[test]
-    fn select_best_layer_ignores_other_buildpacks_plan_entries() {
-        let l1 = StoredLayer {
-            id: "p0".to_string(),
-            metadata: version_table("1.7"),
-            sbom_source: None,
-        };
-        let l2 = StoredLayer {
-            id: "s0".to_string(),
-            metadata: version_table("1.7.1"),
-            sbom_source: None,
-        };
-
+    fn strict_match_ignores_other_buildpacks_plan_entries() {
         let mut other_meta = toml::Table::new();
         other_meta.insert("version".into(), toml::Value::String("1.7.1".into()));
         let plan = PlanToml {
@@ -593,9 +831,537 @@ mod tests {
             }],
         };
 
-        let layers = [l1, l2];
-        let selected = select_best_layer(&layers, &plan, "hone/toy-jq").unwrap();
-        assert_eq!(selected.id, "p0");
+        let reqs = plan_requirements_for_bp(&plan, "hone/toy-jq");
+        assert!(reqs.is_empty());
+        assert!(!matches_any_req(&version_table("1.7.1"), &reqs, "jq"));
+    }
+
+    #[test]
+    fn strict_match_prevents_same_version_cross_layer_bleed_and_honors_daypack_provides() {
+        let tmp = TestTempDir::new("provide-binding");
+        let layers = tmp.path().join("layers");
+        let cache = tmp.path().join("cache");
+        fs::create_dir_all(&layers).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+
+        fs::write(
+            layers.join("group.toml"),
+            "[[group]]\nid = \"hone/mise\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fsutil::write_toml_atomic(&layers.join("analyzed.toml"), &base_analyzed(None)).unwrap();
+
+        let mut rust_meta = version_table("1.85.0");
+        rust_meta.insert(
+            "daypack_provides".into(),
+            toml::Value::String("rust".into()),
+        );
+        let shared = SharedLayersToml {
+            layers: vec![
+                // Same version "1.7" as requested `tool-yq`, must NOT match!
+                SharedLayerEntry {
+                    id: "s-jq".to_string(),
+                    buildpack: "hone_mise".to_string(),
+                    name: "tool-jq".to_string(),
+                    cache: true,
+                    sbom_dir: None,
+                    metadata: version_table("1.7"),
+                },
+                // Layer "toolchain" explicitly declares `daypack_provides = "rust"`.
+                SharedLayerEntry {
+                    id: "s-rust".to_string(),
+                    buildpack: "hone_mise".to_string(),
+                    name: "toolchain".to_string(),
+                    cache: true,
+                    sbom_dir: None,
+                    metadata: rust_meta,
+                },
+            ],
+        };
+        fsutil::write_toml_atomic(&cache.join(SHARED_LAYERS_FILENAME), &shared).unwrap();
+
+        fs::write(
+            layers.join("plan.toml"),
+            concat!(
+                "[[entries]]\nname = \"tool-yq\"\n\n[entries.metadata]\nversion = \"1.7\"\n\n",
+                "[[entries]]\n[[entries.requires]]\nname = \"rust\"\n\n[entries.requires.metadata]\nversion = \"1.85.0\"\n",
+            ),
+        )
+        .unwrap();
+
+        let req = restore_layers(&layers, Some(&cache)).unwrap();
+        assert_eq!(
+            req.entries,
+            vec![HydrationRequestEntry {
+                buildpack: "hone_mise".to_string(),
+                layer: "toolchain".to_string(),
+                id: "s-rust".to_string(),
+            }],
+            "tool-jq must not bleed into tool-yq on matching version, and daypack_provides must bind toolchain -> rust"
+        );
+    }
+
+    #[test]
+    fn restore_layers_removes_stale_local_cache_on_prior_match() {
+        let tmp = TestTempDir::new("prior-clears-local");
+        let layers = tmp.path().join("layers");
+        let bp_dir = layers.join("hone_toy-jq");
+        fs::create_dir_all(bp_dir.join("jq")).unwrap();
+        fs::write(bp_dir.join("jq/bin"), "stale-v2").unwrap();
+        fs::write(bp_dir.join("jq.sbom.spdx.json"), "stale-sbom").unwrap();
+        fsutil::write_toml_atomic(
+            &bp_dir.join("jq.toml"),
+            &LayerToml {
+                types: Some(crate::cnb::LayerTypes {
+                    launch: true,
+                    build: true,
+                    cache: true,
+                }),
+                metadata: version_table("2.0"),
+            },
+        )
+        .unwrap();
+
+        fs::write(
+            layers.join("group.toml"),
+            "[[group]]\nid = \"hone/toy-jq\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        let mut prior_layers = BTreeMap::new();
+        prior_layers.insert(
+            "jq".to_string(),
+            AnalyzedLayerMetadata {
+                sha: "p0".to_string(),
+                metadata: version_table("1.0"),
+                build: false,
+                launch: true,
+                cache: false,
+            },
+        );
+        fsutil::write_toml_atomic(
+            &layers.join("analyzed.toml"),
+            &base_analyzed(Some(AnalyzedLayersMetadata {
+                buildpacks: vec![AnalyzedBuildpackMetadata {
+                    key: "hone/toy-jq".to_string(),
+                    version: "0.1.0".to_string(),
+                    layers: prior_layers,
+                }],
+            })),
+        )
+        .unwrap();
+        fs::write(
+            layers.join("plan.toml"),
+            "[[entries]]\nname = \"jq\"\n\n[entries.metadata]\nversion = \"1.0\"\n",
+        )
+        .unwrap();
+
+        let req = restore_layers(&layers, None).unwrap();
+        assert!(req.entries.is_empty());
+        assert!(
+            !bp_dir.join("jq").exists(),
+            "stale local cache=true dir must be deleted when prior layer matches"
+        );
+        assert!(!bp_dir.join("jq.sbom.spdx.json").exists());
+        let toml: LayerToml = fsutil::read_toml(&bp_dir.join("jq.toml")).unwrap();
+        assert_eq!(
+            toml.metadata.get("version").and_then(toml::Value::as_str),
+            Some("1.0")
+        );
+    }
+
+    #[test]
+    fn metadata_matches_exact_ignores_daypack_keys_and_rejects_partial_or_extra_keys() {
+        let mut layer_meta = toml::Table::new();
+        layer_meta.insert("version".into(), toml::Value::String("1.82.0".into()));
+        layer_meta.insert(
+            "target".into(),
+            toml::Value::String("x86_64-unknown-linux-gnu".into()),
+        );
+        layer_meta.insert("daypack_share".into(), toml::Value::Boolean(true));
+        layer_meta.insert(
+            "daypack_notes".into(),
+            toml::Value::String("ignored".into()),
+        );
+
+        // Exact match ignoring daypack_* keys.
+        let mut exact_req = toml::Table::new();
+        exact_req.insert("version".into(), toml::Value::String("1.82.0".into()));
+        exact_req.insert(
+            "target".into(),
+            toml::Value::String("x86_64-unknown-linux-gnu".into()),
+        );
+        assert!(metadata_matches_exact(
+            &layer_meta,
+            "tool-rust",
+            &exact_req,
+            "tool-rust"
+        ));
+
+        // Partial match (same version, wrong target) must be rejected.
+        let mut wrong_target = exact_req.clone();
+        wrong_target.insert(
+            "target".into(),
+            toml::Value::String("aarch64-unknown-linux-gnu".into()),
+        );
+        assert!(!metadata_matches_exact(
+            &layer_meta,
+            "tool-rust",
+            &wrong_target,
+            "tool-rust"
+        ));
+
+        // Extra unrequested key (`components`) on layer must be rejected.
+        let mut with_extra = layer_meta.clone();
+        with_extra.insert("components".into(), toml::Value::String("clippy".into()));
+        assert!(!metadata_matches_exact(
+            &with_extra,
+            "tool-rust",
+            &exact_req,
+            "tool-rust"
+        ));
+
+        // Empty req.metadata matches iff req.name == layer_name AND stripped metadata is empty.
+        let empty = toml::Table::new();
+        let mut only_daypack = toml::Table::new();
+        only_daypack.insert("daypack_share".into(), toml::Value::Boolean(true));
+        assert!(metadata_matches_exact(
+            &only_daypack,
+            "tool-jq",
+            &empty,
+            "tool-jq"
+        ));
+        assert!(!metadata_matches_exact(
+            &only_daypack,
+            "other",
+            &empty,
+            "tool-jq"
+        ));
+        assert!(!metadata_matches_exact(
+            &layer_meta,
+            "tool-rust",
+            &empty,
+            "tool-rust"
+        ));
+    }
+
+    #[test]
+    fn restore_layers_prevents_cross_repo_bleed_and_matches_empty_metadata_by_name() {
+        let tmp = TestTempDir::new("no-bleed");
+        let layers = tmp.path().join("layers");
+        let cache = tmp.path().join("cache");
+        fs::create_dir_all(&layers).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+
+        fs::write(
+            layers.join("group.toml"),
+            "[[group]]\nid = \"hone/mise\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fsutil::write_toml_atomic(&layers.join("analyzed.toml"), &base_analyzed(None)).unwrap();
+
+        let mut bare_daypack = toml::Table::new();
+        bare_daypack.insert("daypack_share".into(), toml::Value::Boolean(true));
+        let shared = SharedLayersToml {
+            layers: vec![
+                SharedLayerEntry {
+                    id: "s-rust".to_string(),
+                    buildpack: "hone_mise".to_string(),
+                    name: "tool-rust".to_string(),
+                    cache: true,
+                    sbom_dir: None,
+                    metadata: version_table("1.82.0"),
+                },
+                SharedLayerEntry {
+                    id: "s-bare".to_string(),
+                    buildpack: "hone_mise".to_string(),
+                    name: "tool-bare".to_string(),
+                    cache: true,
+                    sbom_dir: None,
+                    metadata: bare_daypack,
+                },
+            ],
+        };
+        fsutil::write_toml_atomic(&cache.join(SHARED_LAYERS_FILENAME), &shared).unwrap();
+
+        // Request only `tool-python` (3.12) and `tool-bare` (empty metadata).
+        fs::write(
+            layers.join("plan.toml"),
+            "[[entries]]\nname = \"tool-python\"\n\n[entries.metadata]\nversion = \"3.12\"\n\n[[entries]]\nname = \"tool-bare\"\n",
+        )
+        .unwrap();
+
+        let req = restore_layers(&layers, Some(&cache)).unwrap();
+        assert_eq!(
+            req.entries,
+            vec![HydrationRequestEntry {
+                buildpack: "hone_mise".to_string(),
+                layer: "tool-bare".to_string(),
+                id: "s-bare".to_string(),
+            }]
+        );
+        let analyzed: AnalyzedToml = fsutil::read_toml(&layers.join("analyzed.toml")).unwrap();
+        let bp_layers = &analyzed.metadata.unwrap().buildpacks[0].layers;
+        assert!(bp_layers.contains_key("tool-bare"));
+        assert!(bp_layers["tool-bare"].cache);
+        assert_eq!(bp_layers["tool-bare"].sha, "s-bare");
+        assert!(!bp_layers.contains_key("tool-rust"));
+        assert!(!layers.join("hone_mise/tool-bare.toml").exists());
+    }
+
+    #[test]
+    fn restore_layers_keeps_matching_local_cache_and_supersedes_non_matching_local_with_hydration()
+    {
+        let tmp = TestTempDir::new("local-vs-shared");
+        let layers = tmp.path().join("layers");
+        let cache = tmp.path().join("cache");
+        let bp_dir = layers.join("hone_mise");
+        fs::create_dir_all(bp_dir.join("tool-rust")).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+
+        fs::write(bp_dir.join("tool-rust/rustc"), "local-1.81").unwrap();
+        fsutil::write_toml_atomic(
+            &bp_dir.join("tool-rust.toml"),
+            &LayerToml {
+                types: Some(crate::cnb::LayerTypes {
+                    launch: true,
+                    build: true,
+                    cache: true,
+                }),
+                metadata: version_table("1.81.0"),
+            },
+        )
+        .unwrap();
+
+        fs::write(
+            layers.join("group.toml"),
+            "[[group]]\nid = \"hone/mise\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fsutil::write_toml_atomic(&layers.join("analyzed.toml"), &base_analyzed(None)).unwrap();
+
+        let shared = SharedLayersToml {
+            layers: vec![
+                SharedLayerEntry {
+                    id: "s-182".to_string(),
+                    buildpack: "hone_mise".to_string(),
+                    name: "tool-rust".to_string(),
+                    cache: true,
+                    sbom_dir: None,
+                    metadata: version_table("1.82.0"),
+                },
+                SharedLayerEntry {
+                    id: "s-181".to_string(),
+                    buildpack: "hone_mise".to_string(),
+                    name: "tool-rust".to_string(),
+                    cache: true,
+                    sbom_dir: None,
+                    metadata: version_table("1.81.0"),
+                },
+            ],
+        };
+        fsutil::write_toml_atomic(&cache.join(SHARED_LAYERS_FILENAME), &shared).unwrap();
+
+        // Case A: Plan requests 1.81.0 -> local cache kept in place, 0 hydration.
+        fs::write(
+            layers.join("plan.toml"),
+            "[[entries]]\nname = \"tool-rust\"\n\n[entries.metadata]\nversion = \"1.81.0\"\n",
+        )
+        .unwrap();
+        let req_local = restore_layers(&layers, Some(&cache)).unwrap();
+        assert!(req_local.entries.is_empty());
+        let local_after: LayerToml = fsutil::read_toml(&bp_dir.join("tool-rust.toml")).unwrap();
+        assert!(local_after.types.is_none());
+        assert!(bp_dir.join("tool-rust/rustc").is_file());
+
+        // Restore [types] on local cache for Case B & C.
+        let write_local_181 = || {
+            fsutil::write_toml_atomic(
+                &bp_dir.join("tool-rust.toml"),
+                &LayerToml {
+                    types: Some(crate::cnb::LayerTypes {
+                        launch: true,
+                        build: true,
+                        cache: true,
+                    }),
+                    metadata: version_table("1.81.0"),
+                },
+            )
+            .unwrap();
+        };
+
+        // Case B: Empty plan -> local cache kept per CNB single-app semantics, 0 hydration.
+        write_local_181();
+        fs::write(layers.join("plan.toml"), "").unwrap();
+        let req_empty = restore_layers(&layers, Some(&cache)).unwrap();
+        assert!(req_empty.entries.is_empty());
+        assert!(bp_dir.join("tool-rust/rustc").is_file());
+
+        // Case C: Plan requests 1.82.0 -> shared exact match supersedes local via HydrationRequest.
+        write_local_181();
+        fs::write(
+            layers.join("plan.toml"),
+            "[[entries]]\nname = \"tool-rust\"\n\n[entries.metadata]\nversion = \"1.82.0\"\n",
+        )
+        .unwrap();
+        let req_hydrate = restore_layers(&layers, Some(&cache)).unwrap();
+        assert_eq!(
+            req_hydrate.entries,
+            vec![HydrationRequestEntry {
+                buildpack: "hone_mise".to_string(),
+                layer: "tool-rust".to_string(),
+                id: "s-182".to_string(),
+            }]
+        );
+        // Host performs atomic swap; container must not delete local dir or rewrite TOML with shared meta.
+        assert!(bp_dir.join("tool-rust/rustc").is_file());
+        let untouched_toml: LayerToml = fsutil::read_toml(&bp_dir.join("tool-rust.toml")).unwrap();
+        assert_eq!(
+            untouched_toml
+                .metadata
+                .get("version")
+                .and_then(toml::Value::as_str),
+            Some("1.81.0")
+        );
+        let analyzed: AnalyzedToml = fsutil::read_toml(&layers.join("analyzed.toml")).unwrap();
+        let entry = &analyzed.metadata.unwrap().buildpacks[0].layers["tool-rust"];
+        assert_eq!(entry.sha, "s-182");
+        assert!(entry.cache);
+        assert!(!entry.launch);
+    }
+
+    #[test]
+    fn restore_layers_supersedes_stale_local_cache_when_shared_non_cache_matches() {
+        let tmp = TestTempDir::new("non-cache-supersede");
+        let layers = tmp.path().join("layers");
+        let cache = tmp.path().join("cache");
+        let bp_dir = layers.join("hone_toy-jq");
+        fs::create_dir_all(bp_dir.join("jq")).unwrap();
+        fs::create_dir_all(cache.join("sboms/s0")).unwrap();
+        fs::write(bp_dir.join("jq/old"), "stale").unwrap();
+        fs::write(bp_dir.join("jq.sbom.spdx.json"), "stale-sbom").unwrap();
+        fs::write(cache.join("sboms/s0/jq.sbom.cdx.json"), "new-sbom").unwrap();
+        fsutil::write_toml_atomic(
+            &bp_dir.join("jq.toml"),
+            &LayerToml {
+                types: Some(crate::cnb::LayerTypes {
+                    launch: true,
+                    build: true,
+                    cache: true,
+                }),
+                metadata: version_table("1.7"),
+            },
+        )
+        .unwrap();
+
+        fs::write(
+            layers.join("group.toml"),
+            "[[group]]\nid = \"hone/toy-jq\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fsutil::write_toml_atomic(&layers.join("analyzed.toml"), &base_analyzed(None)).unwrap();
+        fs::write(
+            layers.join("plan.toml"),
+            "[[entries]]\nname = \"jq\"\n\n[entries.metadata]\nversion = \"1.7.1\"\n",
+        )
+        .unwrap();
+        fsutil::write_toml_atomic(
+            &cache.join(SHARED_LAYERS_FILENAME),
+            &SharedLayersToml {
+                layers: vec![SharedLayerEntry {
+                    id: "s0".to_string(),
+                    buildpack: "hone_toy-jq".to_string(),
+                    name: "jq".to_string(),
+                    cache: false,
+                    sbom_dir: Some("sboms/s0".to_string()),
+                    metadata: version_table("1.7.1"),
+                }],
+            },
+        )
+        .unwrap();
+
+        let req = restore_layers(&layers, Some(&cache)).unwrap();
+        assert!(req.entries.is_empty());
+        assert!(!bp_dir.join("jq").exists(), "stale local dir removed");
+        assert!(
+            !bp_dir.join("jq.sbom.spdx.json").exists(),
+            "stale local SBOM removed"
+        );
+        assert_eq!(
+            fs::read_to_string(bp_dir.join("jq.sbom.cdx.json")).unwrap(),
+            "new-sbom"
+        );
+        let toml: LayerToml = fsutil::read_toml(&bp_dir.join("jq.toml")).unwrap();
+        assert!(toml.types.is_none());
+        assert_eq!(
+            toml.metadata.get("version").and_then(toml::Value::as_str),
+            Some("1.7.1")
+        );
+    }
+
+    #[test]
+    fn run_creator_lite_returns_needs_hydration_and_skips_builder() {
+        let tmp = TestTempDir::new("needs-hydration");
+        let layers = tmp.path().join("layers");
+        let cache = tmp.path().join("cache");
+        let log_file = tmp.path().join("order.log");
+        fs::create_dir_all(&layers).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fsutil::write_toml_atomic(&layers.join("analyzed.toml"), &base_analyzed(None)).unwrap();
+        fsutil::write_toml_atomic(
+            &cache.join(SHARED_LAYERS_FILENAME),
+            &SharedLayersToml {
+                layers: vec![SharedLayerEntry {
+                    id: "s-cache".to_string(),
+                    buildpack: "hone_mise".to_string(),
+                    name: "tool-rust".to_string(),
+                    cache: true,
+                    sbom_dir: None,
+                    metadata: version_table("1.82.0"),
+                }],
+            },
+        )
+        .unwrap();
+
+        let detector = tmp.path().join("detector");
+        let builder = tmp.path().join("builder");
+        fs::write(
+            &detector,
+            format!(
+                "#!/bin/sh\nset -e\necho detect >> \"{}\"\nprintf '[[group]]\\nid = \"hone/mise\"\\nversion = \"0.1.0\"\\n' > \"{}/group.toml\"\nprintf '[[entries]]\\nname = \"tool-rust\"\\n\\n[entries.metadata]\\nversion = \"1.82.0\"\\n' > \"{}/plan.toml\"\n",
+                log_file.display(),
+                layers.display(),
+                layers.display()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &builder,
+            format!(
+                "#!/bin/sh\nset -e\necho build >> \"{}\"\n",
+                log_file.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&detector, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&builder, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let outcome = run_creator_lite(&CreatorLiteOptions {
+            layers_dir: layers.clone(),
+            cache_dir: Some(cache),
+            detector_path: detector,
+            builder_path: builder,
+        })
+        .unwrap();
+        assert_eq!(outcome, CreatorLiteOutcome::NeedsHydration);
+        assert_eq!(fs::read_to_string(&log_file).unwrap(), "detect\n");
+
+        // Verify zero hidden/extra files written into layers_dir.
+        let names: Vec<String> = fsutil::sorted_dir_entries_if_exists(&layers)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(names, vec!["analyzed.toml", "group.toml", "plan.toml"]);
     }
 
     #[test]
@@ -637,30 +1403,413 @@ mod tests {
         .unwrap();
         assert_eq!(fs::read_to_string(&log_file).unwrap(), "detect\nbuild\n");
 
-        // Now make detector fail with exit code 100 -> builder must NOT run.
-        let fail_detector = tmp.path().join("fail-detector");
-        fs::write(&fail_detector, "#!/bin/sh\nexit 100\n").unwrap();
-        fs::set_permissions(&fail_detector, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::remove_file(&log_file).unwrap();
+        // Now make detector fail with exit code 100 and HYDRATION_EXIT_CODE (75) -> builder must NOT run.
+        for code in [100, HYDRATION_EXIT_CODE] {
+            let fail_detector = tmp.path().join(format!("fail-detector-{code}"));
+            fs::write(&fail_detector, format!("#!/bin/sh\nexit {code}\n")).unwrap();
+            fs::set_permissions(&fail_detector, fs::Permissions::from_mode(0o755)).unwrap();
+            let _ = fs::remove_file(&log_file);
 
-        let err = run_creator_lite(&CreatorLiteOptions {
-            layers_dir: layers,
-            detector_path: fail_detector,
-            builder_path: builder,
-            ..CreatorLiteOptions::default()
-        })
-        .unwrap_err();
+            let err = run_creator_lite(&CreatorLiteOptions {
+                layers_dir: layers.clone(),
+                detector_path: fail_detector,
+                builder_path: builder.clone(),
+                ..CreatorLiteOptions::default()
+            })
+            .unwrap_err();
+            assert!(matches!(
+                err,
+                DaypackError::ContainerFailed {
+                    ref command,
+                    exit_code: Some(actual),
+                    ..
+                } if command == "detector" && actual == code
+            ));
+            assert!(
+                !log_file.exists(),
+                "builder must not run when detector fails with exit {code}"
+            );
+        }
+    }
+
+    #[test]
+    fn restore_layers_rejects_path_traversal_in_analyzed_and_group_toml() {
+        let tmp = TestTempDir::new("traversal");
+        let layers = tmp.path().join("layers");
+        fs::create_dir_all(&layers).unwrap();
+
+        // 1. Malicious group.toml buildpack id (`..`)
+        fs::write(
+            layers.join("group.toml"),
+            "[[group]]\nid = \"..\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fsutil::write_toml_atomic(&layers.join("analyzed.toml"), &base_analyzed(None)).unwrap();
         assert!(matches!(
-            err,
-            DaypackError::ContainerFailed {
-                ref command,
-                exit_code: Some(100),
-                ..
-            } if command == "detector"
+            restore_layers(&layers, None),
+            Err(DaypackError::InvalidConfig(_))
         ));
-        assert!(
-            !log_file.exists(),
-            "builder must not run when detector fails"
+
+        // 2. Malicious analyzed.toml layer names (`../../escape` and `/tmp/abs`)
+        fs::write(
+            layers.join("group.toml"),
+            "[[group]]\nid = \"hone/mise\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        for bad_name in ["../../escape", "/tmp/abs", "..", "."] {
+            let mut bad_layers = BTreeMap::new();
+            bad_layers.insert(
+                bad_name.to_string(),
+                AnalyzedLayerMetadata {
+                    sha: "p0".to_string(),
+                    metadata: version_table("1.0"),
+                    build: false,
+                    launch: true,
+                    cache: false,
+                },
+            );
+            fsutil::write_toml_atomic(
+                &layers.join("analyzed.toml"),
+                &base_analyzed(Some(AnalyzedLayersMetadata {
+                    buildpacks: vec![AnalyzedBuildpackMetadata {
+                        key: "hone/mise".to_string(),
+                        version: "0.1.0".to_string(),
+                        layers: bad_layers,
+                    }],
+                })),
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    restore_layers(&layers, None),
+                    Err(DaypackError::InvalidConfig(_))
+                ),
+                "expected InvalidConfig for layer name `{bad_name}`"
+            );
+        }
+        assert!(!tmp.path().join("escape.toml").exists());
+    }
+
+    #[test]
+    fn restore_layers_deduplicates_renamed_local_layer_via_daypack_provides() {
+        let tmp = TestTempDir::new("renamed-dedup");
+        let layers = tmp.path().join("layers");
+        let cache = tmp.path().join("cache");
+        let bp_dir = layers.join("hone_mise");
+        fs::create_dir_all(bp_dir.join("toolchain")).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+
+        // Local renamed layer `toolchain` satisfies `tool-rust` via `daypack_provides`.
+        fs::write(bp_dir.join("toolchain/rustc"), "local-1.85").unwrap();
+        let mut local_meta = version_table("1.85");
+        local_meta.insert(
+            "daypack_provides".into(),
+            toml::Value::String("tool-rust".into()),
         );
+        fsutil::write_toml_atomic(
+            &bp_dir.join("toolchain.toml"),
+            &LayerToml {
+                types: Some(crate::cnb::LayerTypes {
+                    launch: true,
+                    build: true,
+                    cache: true,
+                }),
+                metadata: local_meta,
+            },
+        )
+        .unwrap();
+
+        fs::write(
+            layers.join("group.toml"),
+            "[[group]]\nid = \"hone/mise\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fsutil::write_toml_atomic(&layers.join("analyzed.toml"), &base_analyzed(None)).unwrap();
+        fs::write(
+            layers.join("plan.toml"),
+            "[[entries]]\nname = \"tool-rust\"\n\n[entries.metadata]\nversion = \"1.85\"\n",
+        )
+        .unwrap();
+
+        // Shared pool still has old layer `tool-rust` with the exact same version.
+        fsutil::write_toml_atomic(
+            &cache.join(SHARED_LAYERS_FILENAME),
+            &SharedLayersToml {
+                layers: vec![SharedLayerEntry {
+                    id: "s-old".to_string(),
+                    buildpack: "hone_mise".to_string(),
+                    name: "tool-rust".to_string(),
+                    cache: true,
+                    sbom_dir: None,
+                    metadata: version_table("1.85"),
+                }],
+            },
+        )
+        .unwrap();
+
+        let req = restore_layers(&layers, Some(&cache)).unwrap();
+        assert!(
+            req.entries.is_empty(),
+            "local renamed `toolchain` (daypack_provides=tool-rust) must consume requirement and avoid re-hydrating old `tool-rust`"
+        );
+        assert!(bp_dir.join("toolchain/rustc").is_file());
+    }
+
+    #[test]
+    fn clean_bp_layers_rejects_degenerate_toml_stems() {
+        for bad_file in [".toml", "..toml", "...toml"] {
+            let tmp = TestTempDir::new("degen-toml");
+            let layers = tmp.path().join("layers");
+            let bp_dir = layers.join("hone_bp");
+            fs::create_dir_all(&bp_dir).unwrap();
+            fs::write(layers.join("sentinel"), "keep").unwrap();
+            fsutil::write_toml_atomic(
+                &bp_dir.join(bad_file),
+                &LayerToml {
+                    types: Some(crate::cnb::LayerTypes {
+                        launch: false,
+                        build: false,
+                        cache: false,
+                    }),
+                    metadata: toml::Table::new(),
+                },
+            )
+            .unwrap();
+
+            assert!(
+                matches!(
+                    clean_bp_layers_for_restore(&bp_dir),
+                    Err(DaypackError::InvalidConfig(_))
+                ),
+                "expected InvalidConfig for `{bad_file}`"
+            );
+            assert!(
+                layers.join("sentinel").is_file(),
+                "parent /layers/ must never be touched"
+            );
+        }
+    }
+
+    #[test]
+    fn restore_layers_prefers_newest_shared_pool_entry_across_renamed_layers() {
+        let tmp = TestTempDir::new("recency-renamed");
+        let layers = tmp.path().join("layers");
+        let cache = tmp.path().join("cache");
+        fs::create_dir_all(&layers).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+
+        fs::write(
+            layers.join("group.toml"),
+            "[[group]]\nid = \"hone/mise\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fsutil::write_toml_atomic(&layers.join("analyzed.toml"), &base_analyzed(None)).unwrap();
+        fs::write(
+            layers.join("plan.toml"),
+            "[[entries]]\nname = \"rust\"\n\n[entries.metadata]\nversion = \"1.85\"\n",
+        )
+        .unwrap();
+
+        // Newer `toolchain` (daypack_provides = "rust") appears BEFORE older alphabetically-earlier `rust`.
+        let mut newer_meta = version_table("1.85");
+        newer_meta.insert(
+            "daypack_provides".into(),
+            toml::Value::String("rust".into()),
+        );
+        fsutil::write_toml_atomic(
+            &cache.join(SHARED_LAYERS_FILENAME),
+            &SharedLayersToml {
+                layers: vec![
+                    SharedLayerEntry {
+                        id: "s-newer".to_string(),
+                        buildpack: "hone_mise".to_string(),
+                        name: "toolchain".to_string(),
+                        cache: true,
+                        sbom_dir: None,
+                        metadata: newer_meta,
+                    },
+                    SharedLayerEntry {
+                        id: "s-older".to_string(),
+                        buildpack: "hone_mise".to_string(),
+                        name: "rust".to_string(),
+                        cache: true,
+                        sbom_dir: None,
+                        metadata: version_table("1.85"),
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        let req = restore_layers(&layers, Some(&cache)).unwrap();
+        assert_eq!(
+            req.entries,
+            vec![HydrationRequestEntry {
+                buildpack: "hone_mise".to_string(),
+                layer: "toolchain".to_string(),
+                id: "s-newer".to_string(),
+            }],
+            "Pass 2 must honor shared_pool recency order instead of alphabetical layer name"
+        );
+    }
+
+    #[test]
+    fn restore_layers_rejects_symlink_detected_bp_and_skips_unlisted_symlink() {
+        let tmp = TestTempDir::new("sym-bp");
+        let layers = tmp.path().join("layers");
+        let victim = tmp.path().join("victim");
+        fs::create_dir_all(&layers).unwrap();
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(victim.join("keep"), "untouched").unwrap();
+
+        fs::write(
+            layers.join("group.toml"),
+            "[[group]]\nid = \"hone/mise\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fsutil::write_toml_atomic(&layers.join("analyzed.toml"), &base_analyzed(None)).unwrap();
+
+        // Unlisted symlinked bp dir in layers_dir must be skipped (victim untouched).
+        let unlisted_sym = layers.join("hone_other");
+        std::os::unix::fs::symlink(&victim, &unlisted_sym).unwrap();
+        assert!(restore_layers(&layers, None).unwrap().entries.is_empty());
+        assert!(victim.join("keep").is_file());
+
+        // Detected buildpack dir being a symlink must be rejected.
+        let detected_sym = layers.join("hone_mise");
+        std::os::unix::fs::symlink(&victim, &detected_sym).unwrap();
+        let err = restore_layers(&layers, None).unwrap_err();
+        assert!(matches!(err, DaypackError::InvalidConfig(_)));
+        assert!(victim.join("keep").is_file());
+    }
+
+    #[test]
+    fn clean_bp_layers_removes_orphaned_cache_toml_and_unlinks_symlink_dir() {
+        let tmp = TestTempDir::new("orphan-cache");
+        let bp_dir = tmp.path().join("bp");
+        let victim = tmp.path().join("victim");
+        fs::create_dir_all(&bp_dir).unwrap();
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(victim.join("keep"), "untouched").unwrap();
+
+        // 1. Orphaned cache=true TOML with missing dir + SBOM.
+        fsutil::write_toml_atomic(
+            &bp_dir.join("orphan.toml"),
+            &LayerToml {
+                types: Some(crate::cnb::LayerTypes {
+                    launch: false,
+                    build: true,
+                    cache: true,
+                }),
+                metadata: version_table("1.0"),
+            },
+        )
+        .unwrap();
+        fs::write(bp_dir.join("orphan.sbom.cdx.json"), "{}").unwrap();
+
+        // 2. cache=true TOML pointing to a symlinked layer dir.
+        fsutil::write_toml_atomic(
+            &bp_dir.join("sym.toml"),
+            &LayerToml {
+                types: Some(crate::cnb::LayerTypes {
+                    launch: false,
+                    build: true,
+                    cache: true,
+                }),
+                metadata: version_table("1.0"),
+            },
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&victim, bp_dir.join("sym")).unwrap();
+        fs::write(bp_dir.join("sym.sbom.cdx.json"), "{}").unwrap();
+
+        // 3. Real cache=true dir must still be kept with [types] stripped.
+        fs::create_dir_all(bp_dir.join("real")).unwrap();
+        fs::write(bp_dir.join("real/bin"), "ok").unwrap();
+        fsutil::write_toml_atomic(
+            &bp_dir.join("real.toml"),
+            &LayerToml {
+                types: Some(crate::cnb::LayerTypes {
+                    launch: false,
+                    build: true,
+                    cache: true,
+                }),
+                metadata: version_table("2.0"),
+            },
+        )
+        .unwrap();
+
+        let kept = clean_bp_layers_for_restore(&bp_dir).unwrap();
+        assert_eq!(kept.keys().cloned().collect::<Vec<_>>(), vec!["real"]);
+        assert!(!bp_dir.join("orphan.toml").exists());
+        assert!(!bp_dir.join("orphan.sbom.cdx.json").exists());
+        assert!(!bp_dir.join("sym.toml").exists());
+        assert!(!bp_dir.join("sym.sbom.cdx.json").exists());
+        assert!(fs::symlink_metadata(bp_dir.join("sym")).is_err());
+        assert!(
+            victim.join("keep").is_file(),
+            "victim outside bp_dir must never be touched"
+        );
+        assert!(bp_dir.join("real/bin").is_file());
+    }
+
+    #[test]
+    fn restore_layers_rejects_symlinks_under_sbom_launch_before_copying() {
+        let tmp = TestTempDir::new("sbom-launch-sym");
+        let victim = tmp.path().join("victim");
+        fs::create_dir_all(&victim).unwrap();
+        fs::write(victim.join("sbom.cdx.json"), r#"{"secret":"host"}"#).unwrap();
+
+        let make_layers = |tag: &str| {
+            let layers = tmp.path().join(tag);
+            fs::create_dir_all(&layers).unwrap();
+            fs::write(
+                layers.join("group.toml"),
+                "[[group]]\nid = \"hone/toy-jq\"\nversion = \"0.1.0\"\napi = \"0.12\"\n",
+            )
+            .unwrap();
+            fs::write(layers.join("plan.toml"), "").unwrap();
+            let mut prior_layers = BTreeMap::new();
+            prior_layers.insert(
+                "jq".to_string(),
+                AnalyzedLayerMetadata {
+                    sha: "p0".to_string(),
+                    metadata: version_table("1.7"),
+                    build: false,
+                    launch: true,
+                    cache: false,
+                },
+            );
+            let analyzed = base_analyzed(Some(AnalyzedLayersMetadata {
+                buildpacks: vec![AnalyzedBuildpackMetadata {
+                    key: "hone/toy-jq".to_string(),
+                    version: "0.1.0".to_string(),
+                    layers: prior_layers,
+                }],
+            }));
+            fsutil::write_toml_atomic(&layers.join("analyzed.toml"), &analyzed).unwrap();
+            layers
+        };
+
+        // 1. Symlinked /layers/sbom/launch
+        let l1 = make_layers("l1");
+        fs::create_dir_all(l1.join("sbom")).unwrap();
+        std::os::unix::fs::symlink(&victim, l1.join("sbom/launch")).unwrap();
+        assert!(matches!(
+            restore_layers(&l1, None).unwrap_err(),
+            DaypackError::InvalidConfig(_)
+        ));
+        assert!(!l1.join("hone_toy-jq/jq.sbom.cdx.json").exists());
+
+        // 2. Symlinked /layers/sbom/launch/<bp>/<layer>
+        let l2 = make_layers("l2");
+        fs::create_dir_all(l2.join("sbom/launch/hone_toy-jq")).unwrap();
+        std::os::unix::fs::symlink(&victim, l2.join("sbom/launch/hone_toy-jq/jq")).unwrap();
+        assert!(matches!(
+            restore_layers(&l2, None).unwrap_err(),
+            DaypackError::InvalidConfig(_)
+        ));
+        assert!(!l2.join("hone_toy-jq/jq.sbom.cdx.json").exists());
+        assert!(victim.join("sbom.cdx.json").is_file());
     }
 }

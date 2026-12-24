@@ -371,6 +371,22 @@ pub struct LayerTypes {
     pub cache: bool,
 }
 
+/// Returns a copy of `meta` with all `daypack_*` keys removed (identity-only metadata).
+pub(crate) fn strip_daypack_keys(meta: &toml::Table) -> toml::Table {
+    meta.iter()
+        .filter(|(k, _)| !k.starts_with("daypack_"))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+/// Returns the non-empty `daypack_provides` binding declared in `metadata`, if present.
+pub(crate) fn layer_provides(metadata: &toml::Table) -> Option<&str> {
+    metadata
+        .get("daypack_provides")
+        .and_then(toml::Value::as_str)
+        .filter(|s| !s.is_empty())
+}
+
 impl LayerToml {
     /// Returns a clone of this layer metadata with `[types]` removed (`spec/buildpack.md:314`).
     pub fn without_types(&self) -> Self {
@@ -378,6 +394,11 @@ impl LayerToml {
             types: None,
             metadata: self.metadata.clone(),
         }
+    }
+
+    /// Returns identity metadata with all `daypack_*` keys stripped.
+    pub(crate) fn identity_metadata(&self) -> toml::Table {
+        strip_daypack_keys(&self.metadata)
     }
 
     /// Returns `true` when `[metadata] daypack_share = true` is explicitly set.

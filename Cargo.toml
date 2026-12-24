@@ -6,6 +6,7 @@ description = "CNB dev inner-loop platform with shared OCI /layers"
 
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
+libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
 thiserror = "2"

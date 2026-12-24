@@ -12,13 +12,15 @@ use crate::cnb::{
 };
 use crate::creator::{
     self, CONTAINER_CACHE_DIR, CONTAINER_DAYPACK_IMAGE_DIR, CONTAINER_DAYPACK_IMAGE_ENTRYPOINT,
-    CONTAINER_DAYPACK_PATH, SHARED_LAYERS_FILENAME, SharedLayerEntry, SharedLayersToml,
+    CONTAINER_DAYPACK_PATH, CreatorLiteOutcome, HYDRATION_EXIT_CODE, HydrationRequest,
+    HydrationRequestEntry, SHARED_LAYERS_FILENAME, SharedLayerEntry, SharedLayersToml,
 };
 use crate::error::{DaypackError, Result};
 use crate::fsutil;
 use crate::runtime::{self, ContainerRuntime, ContainerSpec, ContainerStdio, MountKind, MountSpec};
 use crate::store::{
-    LaunchLayerMount, LayerBacking, ProjectManifest, ProjectPaths, ShareMode, SharedLayer, Store,
+    self, CacheIndex, CacheIndexEntry, CloneOutcome, LaunchLayerMount, LayerBacking,
+    ProjectManifest, ProjectPaths, ShareMode, SharedLayer, Store,
 };
 
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -67,7 +69,7 @@ pub struct BuildOptions {
     pub creator_mode: CreatorMode,
 }
 
-/// Outcome for a single active launch layer during `daypack build`.
+/// Outcome for a single reported layer (launch or cache-only) during `daypack build`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LayerOutcome {
     /// Layer was reused without re-running installation or re-exporting.
@@ -83,9 +85,11 @@ pub struct LayerReport {
     pub buildpack: String,
     /// Layer name.
     pub layer: String,
+    /// Whether this layer is included in `manifest.toml` for `launch` (`launch = true`).
+    pub launch: bool,
     /// Whether the layer was reused or freshly built.
     pub outcome: LayerOutcome,
-    /// Backing storage recorded in `manifest.toml`.
+    /// Backing storage recorded in `manifest.toml` (or immutable `shared/` backing for `launch = false`).
     pub backing: LayerBacking,
 }
 
@@ -94,11 +98,21 @@ pub struct LayerReport {
 pub enum BuildPhaseTimings {
     /// Single-container `creator-lite` duration (`detect` → `restore` → `build`).
     CreatorLite(Duration),
-    /// Phased non-creator durations (`detector` container, host `restore`, `builder` container).
+    /// Adaptive 2-container `creator-lite` duration when a cross-project `cache = true` layer
+    /// required host CoW hydration (`creator-lite` detect+restore → host hydrate → `builder`).
+    CreatorLiteHydrated {
+        /// Container #1 (`creator-lite` `detector` + `restore_layers`) duration.
+        detect_restore: Duration,
+        /// Host-side allowlist validation + CoW hydration + initial `lstat` fingerprint duration.
+        hydrate: Duration,
+        /// Container #2 (`/cnb/lifecycle/builder`) duration.
+        build: Duration,
+    },
+    /// Phased non-creator durations (`detector` container, host `restore` + inline hydration, `builder` container).
     Phased {
         /// Phase 2 (`detector` container) duration.
         detect: Duration,
-        /// Phase 3 (host `restore_layers`) duration.
+        /// Phase 3 (host `restore_layers` + inline host hydration) duration.
         restore: Duration,
         /// Phase 4 (`builder` container) duration.
         build: Duration,
@@ -167,7 +181,20 @@ struct AllowlistKey {
     id: String,
 }
 
-type RestoreAllowlist = BTreeMap<AllowlistKey, LayerBacking>;
+struct AllowlistEntry {
+    backing: LayerBacking,
+    content_path: Option<PathBuf>,
+    layer_toml: LayerToml,
+    sbom_dir: Option<PathBuf>,
+}
+
+impl AllowlistEntry {
+    fn is_cache(&self) -> bool {
+        self.layer_toml.flags().cache
+    }
+}
+
+type RestoreAllowlist = BTreeMap<AllowlistKey, AllowlistEntry>;
 
 #[derive(Default)]
 struct AnalyzeState {
@@ -177,10 +204,12 @@ struct AnalyzeState {
 
 /// Host-side state prepared by Phase 1 (`analyze`) and consumed by `creator-lite` and `export`.
 struct AnalyzeOutput {
-    /// Host-authoritative allowlist mapping `(escaped_bp, layer, opaque_id)` -> `LayerBacking`.
+    /// Host-authoritative allowlist mapping `(escaped_bp, layer, opaque_id)` -> `AllowlistEntry`.
     allowlist: RestoreAllowlist,
     /// Normalized local layer image references fetched once in `ShareMode::Image`.
     existing_images: BTreeSet<String>,
+    /// Disposable `lstat` cache index loaded from `projects/<hash>/cache-index.toml`.
+    prior_cache_index: BTreeMap<(String, String), CacheIndexEntry>,
     /// Optional ephemeral RO `CNB_CACHE_DIR` (`shared-layers.toml` + `sboms/`).
     cache_dir: Option<TempDirGuard>,
 }
@@ -209,6 +238,22 @@ struct ExportContext<'a> {
     share_mode: ShareMode,
     restored_layers: &'a BTreeMap<(String, String), LayerBacking>,
     existing_images: &'a BTreeSet<String>,
+    known_cache_states: &'a BTreeMap<(String, String), CacheIndexEntry>,
+}
+
+#[derive(Debug)]
+struct ExportedLayer {
+    mount: Option<LaunchLayerMount>,
+    report: LayerReport,
+    cache_entry: Option<CacheIndexEntry>,
+}
+
+struct LayerExportTarget<'a> {
+    bp_dir: &'a Path,
+    escaped_bp: &'a str,
+    layer_name: &'a str,
+    layer_dir: &'a Path,
+    layer_toml: &'a LayerToml,
 }
 
 /// Top-level `daypack` CNB platform orchestrator (`analyze` → `creator-lite` → `export` + `launch`, `inspect`, and `clean`).
@@ -239,7 +284,8 @@ impl<R: ContainerRuntime> Daypack<R> {
     }
 
     /// Executes the 5 CNB build phases (`analyze` on host → `detect`/`restore`/`build` in one
-    /// `creator-lite` container → `export` on host).
+    /// `creator-lite` container, or adaptively split into 2 containers when cross-project
+    /// `cache = true` layers require host CoW hydration → `export` on host).
     pub fn build(&self, opts: &BuildOptions) -> Result<BuildReport> {
         let total_start = Instant::now();
         let workspace = canonical_workspace(&opts.workspace)?;
@@ -286,7 +332,10 @@ impl<R: ContainerRuntime> Daypack<R> {
             stdio: phase_stdio,
         };
 
-        // Phases 2–4: either single-container `creator-lite` or phased `detector` → host `restore` → `builder`.
+        // Phases 2–4: either single-container `creator-lite` (with adaptive host CoW hydration)
+        // or phased `detector` → host `restore` (+ inline hydration) → `builder`.
+        let mut warned_copy_fallback = false;
+        let mut known_cache_states = analyze_out.prior_cache_index;
         timings.execution = match &creator {
             ResolvedCreator::Binary(_) | ResolvedCreator::Image(_) => {
                 let t = Instant::now();
@@ -295,8 +344,34 @@ impl<R: ContainerRuntime> Daypack<R> {
                     ResolvedCreator::Image(image_ref) => Some(image_ref.as_str()),
                     _ => None,
                 };
-                run_creator_lite_container(&self.runtime, &spec, creator_image, opts.quiet)?;
-                BuildPhaseTimings::CreatorLite(t.elapsed())
+                match run_creator_lite_container(&self.runtime, &spec, creator_image, opts.quiet)? {
+                    CreatorLiteOutcome::Completed => BuildPhaseTimings::CreatorLite(t.elapsed()),
+                    CreatorLiteOutcome::NeedsHydration => {
+                        let detect_restore = t.elapsed();
+                        let t_hydrate = Instant::now();
+                        let req = extract_hydration_requests(&project.layers_dir)?;
+                        let hydrated = self.hydrate_from_allowlist(
+                            &req.entries,
+                            &analyze_out.allowlist,
+                            &project,
+                            &mut warned_copy_fallback,
+                        )?;
+                        known_cache_states.extend(hydrated);
+                        let hydrate = t_hydrate.elapsed();
+
+                        let t_build = Instant::now();
+                        let build_spec =
+                            build_lifecycle_phase_spec(&container_inputs, "/cnb/lifecycle/builder");
+                        run_phase_container(&self.runtime, "builder", &build_spec)?;
+                        let build = t_build.elapsed();
+
+                        BuildPhaseTimings::CreatorLiteHydrated {
+                            detect_restore,
+                            hydrate,
+                            build,
+                        }
+                    }
+                }
             }
             ResolvedCreator::Disabled => {
                 let t_detect = Instant::now();
@@ -306,7 +381,17 @@ impl<R: ContainerRuntime> Daypack<R> {
                 let detect = t_detect.elapsed();
 
                 let t_restore = Instant::now();
-                creator::restore_layers(&project.layers_dir, container_inputs.cache_dir)?;
+                let hydration =
+                    creator::restore_layers(&project.layers_dir, container_inputs.cache_dir)?;
+                if !hydration.entries.is_empty() {
+                    let hydrated = self.hydrate_from_allowlist(
+                        &hydration.entries,
+                        &analyze_out.allowlist,
+                        &project,
+                        &mut warned_copy_fallback,
+                    )?;
+                    known_cache_states.extend(hydrated);
+                }
                 let restore = t_restore.elapsed();
 
                 let t_build = Instant::now();
@@ -323,9 +408,9 @@ impl<R: ContainerRuntime> Daypack<R> {
             }
         };
 
-        // Phase 5: export (host-side allowlist resolution + local/shared export).
+        // Phase 5: export (host-side allowlist resolution + lstat-indexed cache + local/shared export).
         let t = Instant::now();
-        let group: GroupToml = fsutil::read_toml(&project.layers_dir.join("group.toml"))?;
+        let group: GroupToml = fsutil::read_toml_no_follow(&project.layers_dir.join("group.toml"))?;
         let restored_layers =
             resolve_restored_from_analyzed(&project.layers_dir, &analyze_out.allowlist)?;
         let export_ctx = ExportContext {
@@ -333,9 +418,15 @@ impl<R: ContainerRuntime> Daypack<R> {
             share_mode: opts.share_mode,
             restored_layers: &restored_layers,
             existing_images: &analyze_out.existing_images,
+            known_cache_states: &known_cache_states,
         };
-        let (manifest, layers) =
-            self.phase_export(&export_ctx, &workspace, &resolved.image, &group)?;
+        let (manifest, layers) = self.phase_export(
+            &export_ctx,
+            &workspace,
+            &resolved.image,
+            &group,
+            &mut warned_copy_fallback,
+        )?;
         timings.export = t.elapsed();
         timings.total = total_start.elapsed();
 
@@ -389,6 +480,11 @@ impl<R: ContainerRuntime> Daypack<R> {
             cnb::EXEC_ENV_DEVELOPMENT.to_string(),
         );
 
+        let config_dir = project.layers_dir.join("config");
+        let meta_path = config_dir.join("metadata.toml");
+        fsutil::ensure_real_dir_or_missing(&config_dir)?;
+        fsutil::ensure_real_file_or_missing(&meta_path)?;
+
         let mut mounts = vec![
             MountSpec {
                 kind: MountKind::Bind {
@@ -405,9 +501,7 @@ impl<R: ContainerRuntime> Daypack<R> {
                 read_only: false,
             },
             MountSpec {
-                kind: MountKind::Bind {
-                    source: project.layers_dir.join("config/metadata.toml"),
-                },
+                kind: MountKind::Bind { source: meta_path },
                 destination: PathBuf::from("/layers/config/metadata.toml"),
                 read_only: true,
             },
@@ -418,7 +512,24 @@ impl<R: ContainerRuntime> Daypack<R> {
                 .join(&layer_mount.buildpack)
                 .join(&layer_mount.layer);
             let kind = match &layer_mount.backing {
-                LayerBacking::Local { path } | LayerBacking::Bind { path, .. } => MountKind::Bind {
+                LayerBacking::Local { path } => {
+                    if let Some(bp_dir) = path.parent() {
+                        fsutil::ensure_real_dir_or_missing(bp_dir)?;
+                    }
+                    fsutil::ensure_real_dir_or_missing(path)?;
+                    if !path.is_dir() {
+                        return Err(DaypackError::InvalidConfig(format!(
+                            "local launch layer `{}/{}` directory missing: {}",
+                            layer_mount.buildpack,
+                            layer_mount.layer,
+                            path.display()
+                        )));
+                    }
+                    MountKind::Bind {
+                        source: path.clone(),
+                    }
+                }
+                LayerBacking::Bind { path, .. } => MountKind::Bind {
                     source: path.clone(),
                 },
                 LayerBacking::Image { reference, .. } => MountKind::Image {
@@ -469,13 +580,7 @@ impl<R: ContainerRuntime> Daypack<R> {
                     manifest: project.manifest_path.clone(),
                 })?;
 
-        let meta_path = project.layers_dir.join("config/metadata.toml");
-        let buildpacks = if meta_path.is_file() {
-            let meta: LaunchMetadataToml = fsutil::read_toml(&meta_path)?;
-            meta.buildpacks
-        } else {
-            Vec::new()
-        };
+        let buildpacks = load_launch_metadata_no_follow(&project.layers_dir)?;
 
         Ok(InspectReport {
             project_dir: project.root,
@@ -503,13 +608,21 @@ impl<R: ContainerRuntime> Daypack<R> {
         buildpacks: Option<&[BuildpackRef]>,
         share_mode: ShareMode,
     ) -> Result<AnalyzeOutput> {
-        // Clear any leftover /layers/sbom/launch staging from an interrupted prior run.
-        let sbom_launch_root = project.layers_dir.join("sbom").join("launch");
-        if sbom_launch_root.exists() {
-            fs::remove_dir_all(&sbom_launch_root).map_err(fsutil::io_err(&sbom_launch_root))?;
-        }
+        // Clear any leftover /layers/sbom/launch staging from an interrupted prior run
+        // (rejecting symlinks and safely handling read-only 0555 dirs).
+        let sbom_dir = project.layers_dir.join("sbom");
+        fsutil::ensure_real_dir_or_missing(&sbom_dir)?;
+        let sbom_launch_root = sbom_dir.join("launch");
+        fsutil::remove_entry_no_follow(&sbom_launch_root)?;
 
         let prior_manifest = self.store.load_manifest(project)?;
+        let prior_cache_index = self
+            .store
+            .load_cache_index(project)?
+            .entries
+            .into_iter()
+            .map(|e| ((e.buildpack.clone(), e.layer.clone()), e))
+            .collect();
         let all_shared = if share_mode != ShareMode::Off {
             self.store.list_all_shared_layers(share_mode)?
         } else {
@@ -543,7 +656,9 @@ impl<R: ContainerRuntime> Daypack<R> {
             },
             metadata: analyzed_metadata,
         };
-        fsutil::write_toml_atomic(&project.layers_dir.join("analyzed.toml"), &analyzed)?;
+        let analyzed_path = project.layers_dir.join("analyzed.toml");
+        fsutil::ensure_real_file_or_missing(&analyzed_path)?;
+        fsutil::write_toml_atomic(&analyzed_path, &analyzed)?;
         write_or_clear_order_toml(project, buildpacks)?;
 
         let cache_dir =
@@ -552,6 +667,7 @@ impl<R: ContainerRuntime> Daypack<R> {
         Ok(AnalyzeOutput {
             allowlist: state.allowlist,
             existing_images,
+            prior_cache_index,
             cache_dir,
         })
     }
@@ -611,6 +727,11 @@ impl<R: ContainerRuntime> Daypack<R> {
             else {
                 continue;
             };
+            // Never seed `cache = true` layers into `analyzed.toml` as `cache = false` prior
+            // launch-only layers or deduplicate them out of `stage_shared_cache`.
+            if info.layer_toml.flags().cache {
+                continue;
+            }
             let id = format!("p{prior_seq}");
             prior_seq += 1;
 
@@ -629,7 +750,12 @@ impl<R: ContainerRuntime> Daypack<R> {
                     layer: mount.layer.clone(),
                     id: id.clone(),
                 },
-                info.backing.clone(),
+                AllowlistEntry {
+                    backing: info.backing.clone(),
+                    content_path: None,
+                    layer_toml: info.layer_toml.clone(),
+                    sbom_dir: info.sbom_dir.clone(),
+                },
             );
             state
                 .seen_backings
@@ -705,13 +831,25 @@ impl<R: ContainerRuntime> Daypack<R> {
             let id = format!("s{shared_seq}");
             shared_seq += 1;
 
+            let sbom_src =
+                self.store
+                    .shared_sboms_dir(&shared.buildpack, &shared.layer, &shared.digest);
+            let has_sboms = fsutil::has_layer_sboms(&sbom_src, &shared.layer)?;
+            let sbom_rel = has_sboms.then(|| format!("sboms/{id}"));
+
+            let is_cache = shared.is_cache();
             state.allowlist.insert(
                 AllowlistKey {
                     buildpack: shared.buildpack.clone(),
                     layer: shared.layer.clone(),
                     id: id.clone(),
                 },
-                shared.backing.clone(),
+                AllowlistEntry {
+                    backing: shared.backing.clone(),
+                    content_path: shared.content_path.clone(),
+                    layer_toml: shared.layer_toml.clone(),
+                    sbom_dir: has_sboms.then(|| sbom_src.clone()),
+                },
             );
             state
                 .seen_backings
@@ -719,17 +857,12 @@ impl<R: ContainerRuntime> Daypack<R> {
                 .or_default()
                 .push(shared.backing);
 
-            let sbom_src =
-                self.store
-                    .shared_sboms_dir(&shared.buildpack, &shared.layer, &shared.digest);
-            let has_sboms = fsutil::has_layer_sboms(&sbom_src, &shared.layer)?;
-            let sbom_rel = has_sboms.then(|| format!("sboms/{id}"));
-
             shared_entries.push((
                 SharedLayerEntry {
                     id,
                     buildpack: shared.buildpack,
                     name: shared.layer,
+                    cache: is_cache,
                     sbom_dir: sbom_rel,
                     metadata: shared.layer_toml.metadata,
                 },
@@ -790,31 +923,7 @@ impl<R: ContainerRuntime> Daypack<R> {
                 if share_mode != ShareMode::Bind || !path.is_dir() {
                     return Ok(None);
                 }
-                let shared_toml =
-                    self.store
-                        .shared_layer_toml_path(&mount.buildpack, &mount.layer, digest);
-                let toml_path = if project_toml.is_file() {
-                    project_toml
-                } else if shared_toml.is_file() {
-                    shared_toml
-                } else {
-                    return Ok(None);
-                };
-                let shared_sboms =
-                    self.store
-                        .shared_sboms_dir(&mount.buildpack, &mount.layer, digest);
-                let sbom_dir = if fsutil::has_layer_sboms(&project_sbom_dir, &mount.layer)? {
-                    Some(project_sbom_dir)
-                } else if fsutil::has_layer_sboms(&shared_sboms, &mount.layer)? {
-                    Some(shared_sboms)
-                } else {
-                    None
-                };
-                Ok(Some(PriorLayerInfo {
-                    layer_toml: fsutil::read_toml(&toml_path)?,
-                    backing: mount.backing.clone(),
-                    sbom_dir,
-                }))
+                self.load_shared_prior_info(mount, digest, &project_toml, &project_sbom_dir)
             }
             LayerBacking::Image { digest, reference } => {
                 if share_mode != ShareMode::Image
@@ -822,33 +931,118 @@ impl<R: ContainerRuntime> Daypack<R> {
                 {
                     return Ok(None);
                 }
-                let shared_toml =
-                    self.store
-                        .shared_layer_toml_path(&mount.buildpack, &mount.layer, digest);
-                let toml_path = if project_toml.is_file() {
-                    project_toml
-                } else if shared_toml.is_file() {
-                    shared_toml
-                } else {
-                    return Ok(None);
-                };
-                let shared_sboms =
-                    self.store
-                        .shared_sboms_dir(&mount.buildpack, &mount.layer, digest);
-                let sbom_dir = if fsutil::has_layer_sboms(&project_sbom_dir, &mount.layer)? {
-                    Some(project_sbom_dir)
-                } else if fsutil::has_layer_sboms(&shared_sboms, &mount.layer)? {
-                    Some(shared_sboms)
-                } else {
-                    None
-                };
-                Ok(Some(PriorLayerInfo {
-                    layer_toml: fsutil::read_toml(&toml_path)?,
-                    backing: mount.backing.clone(),
-                    sbom_dir,
-                }))
+                self.load_shared_prior_info(mount, digest, &project_toml, &project_sbom_dir)
             }
         }
+    }
+
+    fn load_shared_prior_info(
+        &self,
+        mount: &LaunchLayerMount,
+        digest: &str,
+        project_toml: &Path,
+        project_sbom_dir: &Path,
+    ) -> Result<Option<PriorLayerInfo>> {
+        let shared_toml = self
+            .store
+            .shared_layer_toml_path(&mount.buildpack, &mount.layer, digest);
+        let toml_path = if project_toml.is_file() {
+            project_toml
+        } else if shared_toml.is_file() {
+            shared_toml.as_path()
+        } else {
+            return Ok(None);
+        };
+        let shared_sboms = self
+            .store
+            .shared_sboms_dir(&mount.buildpack, &mount.layer, digest);
+        let sbom_dir = if fsutil::has_layer_sboms(project_sbom_dir, &mount.layer)? {
+            Some(project_sbom_dir.to_path_buf())
+        } else if fsutil::has_layer_sboms(&shared_sboms, &mount.layer)? {
+            Some(shared_sboms)
+        } else {
+            None
+        };
+        Ok(Some(PriorLayerInfo {
+            layer_toml: fsutil::read_toml(toml_path)?,
+            backing: mount.backing.clone(),
+            sbom_dir,
+        }))
+    }
+
+    fn hydrate_from_allowlist(
+        &self,
+        requests: &[HydrationRequestEntry],
+        allowlist: &RestoreAllowlist,
+        project: &ProjectPaths,
+        warned_copy_fallback: &mut bool,
+    ) -> Result<BTreeMap<(String, String), CacheIndexEntry>> {
+        let mut hydrated = BTreeMap::new();
+        for req in requests {
+            let allow_key = AllowlistKey {
+                buildpack: req.buildpack.clone(),
+                layer: req.layer.clone(),
+                id: req.id.clone(),
+            };
+            let Some(entry) = allowlist.get(&allow_key) else {
+                eprintln!(
+                    "daypack warning: ignoring unauthorized hydration request for {}/{} (id={})",
+                    req.buildpack, req.layer, req.id
+                );
+                continue;
+            };
+            if !entry.is_cache() {
+                eprintln!(
+                    "daypack warning: ignoring non-cache hydration request for {}/{} (id={})",
+                    req.buildpack, req.layer, req.id
+                );
+                continue;
+            }
+            let Some(content_dir) = &entry.content_path else {
+                eprintln!(
+                    "daypack warning: ignoring hydration request without content path for {}/{} (id={})",
+                    req.buildpack, req.layer, req.id
+                );
+                continue;
+            };
+
+            let bp_dir = project.layers_dir.join(&req.buildpack);
+            fsutil::ensure_real_dir_or_missing(&bp_dir)?;
+            let outcome = self.store.hydrate_shared_layer(
+                content_dir,
+                &bp_dir,
+                &req.layer,
+                &entry.layer_toml,
+                entry.sbom_dir.as_deref(),
+            )?;
+            emit_copy_fallback_warning_once(outcome, warned_copy_fallback);
+
+            let layer_dir = bp_dir.join(&req.layer);
+            let lstat_tree_hash = fsutil::fingerprint_dir_lstat(&layer_dir)?;
+            let metadata_hash = store::hash_layer_metadata(&entry.layer_toml)?;
+            let digest = match &entry.backing {
+                LayerBacking::Bind { digest, .. } | LayerBacking::Image { digest, .. } => {
+                    digest.clone()
+                }
+                LayerBacking::Local { .. } => {
+                    return Err(DaypackError::InvalidConfig(format!(
+                        "allowlisted shared cache layer `{}/{}` unexpectedly has local backing",
+                        req.buildpack, req.layer
+                    )));
+                }
+            };
+            hydrated.insert(
+                (req.buildpack.clone(), req.layer.clone()),
+                CacheIndexEntry {
+                    buildpack: req.buildpack.clone(),
+                    layer: req.layer.clone(),
+                    digest,
+                    metadata_hash,
+                    lstat_tree_hash,
+                },
+            );
+        }
+        Ok(hydrated)
     }
 
     fn phase_export(
@@ -857,30 +1051,72 @@ impl<R: ContainerRuntime> Daypack<R> {
         workspace: &Path,
         image: &str,
         group: &GroupToml,
+        warned_copy_fallback: &mut bool,
     ) -> Result<(ProjectManifest, Vec<LayerReport>)> {
         let mut manifest_layers = Vec::new();
         let mut layer_reports = Vec::new();
+        let mut next_cache_entries = Vec::new();
 
+        // Pass 1 (read-only): validate every buildpack and layer in `group` before mutating
+        // `exported/` or `shared/`, so a later layer error cannot corrupt earlier exports.
+        let mut validated: Vec<(String, String, LayerToml)> = Vec::new();
         for elem in &group.group {
             let escaped_bp = cnb::escape_buildpack_id(&elem.id);
+            fsutil::validate_single_component("buildpack id", &escaped_bp)?;
             let bp_dir = ctx.project.layers_dir.join(&escaped_bp);
+            fsutil::ensure_real_dir_or_missing(&bp_dir)?;
             for entry in fsutil::sorted_dir_entries_if_exists(&bp_dir)? {
-                let path = entry.path();
-                if !path.is_file() {
-                    continue;
-                }
                 let name = entry.file_name().to_string_lossy().to_string();
                 let Some(layer_name) = fsutil::layer_name_from_toml(&name) else {
                     continue;
                 };
-                if let Some((mount, report)) =
-                    self.export_single_layer(ctx, &escaped_bp, layer_name)?
-                {
+                fsutil::validate_layer_name(layer_name)?;
+                let path = entry.path();
+                let meta = fs::symlink_metadata(&path).map_err(fsutil::io_err(&path))?;
+                if meta.file_type().is_symlink() {
+                    return Err(DaypackError::InvalidConfig(format!(
+                        "refusing to read symlink layer TOML: {}",
+                        path.display()
+                    )));
+                }
+                if !meta.file_type().is_file() {
+                    continue;
+                }
+                let layer_toml = validate_layer_for_export(ctx.project, &escaped_bp, layer_name)?;
+                validated.push((escaped_bp.clone(), layer_name.to_string(), layer_toml));
+            }
+        }
+
+        // Pass 2 (mutating): export each pre-validated layer reusing the parsed `LayerToml`.
+        for (escaped_bp, layer_name, layer_toml) in validated {
+            let bp_dir = ctx.project.layers_dir.join(&escaped_bp);
+            let layer_dir = bp_dir.join(&layer_name);
+            let target = LayerExportTarget {
+                bp_dir: &bp_dir,
+                escaped_bp: &escaped_bp,
+                layer_name: &layer_name,
+                layer_dir: &layer_dir,
+                layer_toml: &layer_toml,
+            };
+            if let Some(exported) =
+                self.export_validated_layer(ctx, &target, warned_copy_fallback)?
+            {
+                if let Some(mount) = exported.mount {
                     manifest_layers.push(mount);
-                    layer_reports.push(report);
+                }
+                layer_reports.push(exported.report);
+                if let Some(cache_entry) = exported.cache_entry {
+                    next_cache_entries.push(cache_entry);
                 }
             }
         }
+
+        self.store.save_cache_index(
+            ctx.project,
+            &CacheIndex {
+                entries: next_cache_entries,
+            },
+        )?;
 
         let manifest = ProjectManifest {
             image: image.to_string(),
@@ -892,175 +1128,436 @@ impl<R: ContainerRuntime> Daypack<R> {
         Ok((manifest, layer_reports))
     }
 
+    #[cfg(test)]
     fn export_single_layer(
         &self,
         ctx: &ExportContext<'_>,
         escaped_bp: &str,
         layer_name: &str,
-    ) -> Result<Option<(LaunchLayerMount, LayerReport)>> {
+        warned_copy_fallback: &mut bool,
+    ) -> Result<Option<ExportedLayer>> {
+        let layer_toml = validate_layer_for_export(ctx.project, escaped_bp, layer_name)?;
         let bp_dir = ctx.project.layers_dir.join(escaped_bp);
-        let toml_path = bp_dir.join(format!("{layer_name}.toml"));
-        let layer_toml: LayerToml = fsutil::read_toml(&toml_path)?;
-        let types = layer_toml.flags();
+        let layer_dir = bp_dir.join(layer_name);
+        let target = LayerExportTarget {
+            bp_dir: &bp_dir,
+            escaped_bp,
+            layer_name,
+            layer_dir: &layer_dir,
+            layer_toml: &layer_toml,
+        };
+        self.export_validated_layer(ctx, &target, warned_copy_fallback)
+    }
+
+    fn export_validated_layer(
+        &self,
+        ctx: &ExportContext<'_>,
+        target: &LayerExportTarget<'_>,
+        warned_copy_fallback: &mut bool,
+    ) -> Result<Option<ExportedLayer>> {
+        let types = target.layer_toml.flags();
+
+        // Missing non-launch `cache = true` / `build = true` layer directories: clean stale
+        // `exported/` and skip (launch-required missing dirs were already rejected in Pass 1).
+        if !target.layer_dir.is_dir() && types.cache && !types.launch {
+            remove_stale_exported_layer(ctx.project, target.escaped_bp, target.layer_name)?;
+            eprintln!(
+                "daypack warning: layer {}/{} declared cache=true without a directory; skipping",
+                target.escaped_bp, target.layer_name
+            );
+            return Ok(None);
+        }
+
+        let is_reusable_launch = !types.build && !types.cache && types.launch;
+        if !is_reusable_launch {
+            remove_stale_exported_layer(ctx.project, target.escaped_bp, target.layer_name)?;
+        }
+
+        // Shared `cache = true` fast-path (supports both `launch = true` and `launch = false`).
+        if types.cache
+            && target.layer_toml.is_daypack_shareable()
+            && ctx.share_mode != ShareMode::Off
+        {
+            return self
+                .export_cached_shared_layer(ctx, target, warned_copy_fallback)
+                .map(Some);
+        }
+
         if !types.launch {
             return Ok(None);
         }
 
-        let layer_dir = bp_dir.join(layer_name);
-        let key = (escaped_bp.to_string(), layer_name.to_string());
-        let is_reusable_launch = !types.build && !types.cache;
+        let key = (target.escaped_bp.to_string(), target.layer_name.to_string());
 
-        let (outcome, backing) = if !layer_dir.exists() {
+        let (outcome, backing) = if !target.layer_dir.exists() {
             let Some(existing) = ctx.restored_layers.get(&key) else {
                 eprintln!(
-                    "daypack warning: layer {escaped_bp}/{layer_name} declared launch=true without a directory or allowlisted restored layer; skipping"
+                    "daypack warning: layer {}/{} declared launch=true without a directory or allowlisted restored layer; skipping",
+                    target.escaped_bp, target.layer_name
                 );
                 return Ok(None);
             };
             // Persist any post-rebuild metadata/SBOM updates per spec/buildpack.md:321-322.
-            if is_reusable_launch {
-                persist_project_layer_metadata(
-                    ctx.project,
-                    &bp_dir,
-                    escaped_bp,
-                    layer_name,
-                    &layer_toml,
-                )?;
-            }
+            persist_project_layer_metadata(
+                ctx.project,
+                target.bp_dir,
+                target.escaped_bp,
+                target.layer_name,
+                target.layer_toml,
+            )?;
             (LayerOutcome::Reused, existing.clone())
-        } else if layer_toml.is_daypack_shareable()
+        } else if target.layer_toml.is_daypack_shareable()
             && is_reusable_launch
             && ctx.share_mode != ShareMode::Off
         {
-            let backing = self.export_shared_layer(
-                ctx,
-                &bp_dir,
-                escaped_bp,
-                layer_name,
-                &layer_dir,
-                &layer_toml,
-            )?;
+            let backing = self.export_shared_layer(ctx, target)?;
             persist_project_layer_metadata(
                 ctx.project,
-                &bp_dir,
-                escaped_bp,
-                layer_name,
-                &layer_toml,
+                target.bp_dir,
+                target.escaped_bp,
+                target.layer_name,
+                target.layer_toml,
             )?;
             (LayerOutcome::Built, backing)
         } else if is_reusable_launch {
-            let backing =
-                self.store
-                    .store_local_exported(ctx.project, escaped_bp, layer_name, &layer_dir)?;
+            let backing = self.store.store_local_exported(
+                ctx.project,
+                target.escaped_bp,
+                target.layer_name,
+                target.layer_dir,
+            )?;
             persist_project_layer_metadata(
                 ctx.project,
-                &bp_dir,
-                escaped_bp,
-                layer_name,
-                &layer_toml,
+                target.bp_dir,
+                target.escaped_bp,
+                target.layer_name,
+                target.layer_toml,
             )?;
             (LayerOutcome::Built, backing)
         } else {
-            // cache=true or build=true launch layer stays in projects/<hash>/layers/<bp>/<layer>.
-            (LayerOutcome::Built, LayerBacking::Local { path: layer_dir })
+            // cache=true (unshared/off) or build=true launch layer stays in projects/<hash>/layers/<bp>/<layer>.
+            (
+                LayerOutcome::Built,
+                LayerBacking::Local {
+                    path: target.layer_dir.to_path_buf(),
+                },
+            )
         };
 
-        let mount = LaunchLayerMount {
-            buildpack: escaped_bp.to_string(),
-            layer: layer_name.to_string(),
-            backing: backing.clone(),
-        };
-        let report = LayerReport {
-            buildpack: escaped_bp.to_string(),
-            layer: layer_name.to_string(),
+        Ok(Some(build_exported_layer(
+            target,
+            types.launch,
             outcome,
             backing,
+            None,
+        )))
+    }
+
+    fn export_cached_shared_layer(
+        &self,
+        ctx: &ExportContext<'_>,
+        target: &LayerExportTarget<'_>,
+        warned_copy_fallback: &mut bool,
+    ) -> Result<ExportedLayer> {
+        let launch = target.layer_toml.flags().launch;
+        let key = (target.escaped_bp.to_string(), target.layer_name.to_string());
+        let lstat_tree_hash = fsutil::fingerprint_dir_lstat(target.layer_dir)?;
+        let metadata_hash = store::hash_layer_metadata(target.layer_toml)?;
+        let cache_hit = ctx.known_cache_states.get(&key).and_then(|known| {
+            if known.lstat_tree_hash != lstat_tree_hash || known.metadata_hash != metadata_hash {
+                return None;
+            }
+            let backing = self.store.resolve_shared_backing(
+                target.escaped_bp,
+                target.layer_name,
+                &known.digest,
+                ctx.share_mode,
+                launch,
+                ctx.existing_images,
+            )?;
+            Some((backing, known.clone()))
+        });
+
+        let (outcome, backing, cache_entry) = if let Some((backing, entry)) = cache_hit {
+            (LayerOutcome::Reused, backing, entry)
+        } else {
+            let digest = Store::hash_layer(target.layer_dir, target.layer_toml)?;
+            // Publish SBOMs before writing `layer.toml` (the commit marker read by `list_shared_layers`).
+            self.copy_shared_sboms_if_absent(
+                target.bp_dir,
+                target.escaped_bp,
+                target.layer_name,
+                &digest,
+            )?;
+            let (bind_backing, clone_outcome) = self.store.store_shared_bind_cow(
+                target.escaped_bp,
+                target.layer_name,
+                &digest,
+                target.layer_dir,
+                target.layer_toml,
+            )?;
+            emit_copy_fallback_warning_once(clone_outcome, warned_copy_fallback);
+
+            let backing = if ctx.share_mode == ShareMode::Image && launch {
+                self.ensure_shared_image(ctx, target, &digest)?
+            } else {
+                bind_backing
+            };
+
+            let entry = CacheIndexEntry {
+                buildpack: target.escaped_bp.to_string(),
+                layer: target.layer_name.to_string(),
+                digest,
+                metadata_hash,
+                lstat_tree_hash,
+            };
+            (LayerOutcome::Built, backing, entry)
         };
-        Ok(Some((mount, report)))
+
+        Ok(build_exported_layer(
+            target,
+            launch,
+            outcome,
+            backing,
+            Some(cache_entry),
+        ))
     }
 
     fn export_shared_layer(
         &self,
         ctx: &ExportContext<'_>,
-        bp_dir: &Path,
-        escaped_bp: &str,
-        layer_name: &str,
-        layer_dir: &Path,
-        layer_toml: &LayerToml,
+        target: &LayerExportTarget<'_>,
     ) -> Result<LayerBacking> {
-        let digest = Store::hash_layer(layer_dir, layer_toml)?;
+        let digest = Store::hash_layer(target.layer_dir, target.layer_toml)?;
+        // Publish SBOMs before writing `layer.toml` (the commit marker read by `list_shared_layers`).
+        self.copy_shared_sboms_if_absent(
+            target.bp_dir,
+            target.escaped_bp,
+            target.layer_name,
+            &digest,
+        )?;
         let backing = match ctx.share_mode {
             ShareMode::Off => unreachable!(),
-            ShareMode::Bind => self
-                .store
-                .store_shared_bind(escaped_bp, layer_name, &digest, layer_dir, layer_toml)?,
+            ShareMode::Bind => self.store.store_shared_bind(
+                target.escaped_bp,
+                target.layer_name,
+                &digest,
+                target.layer_dir,
+                target.layer_toml,
+            )?,
             ShareMode::Image => {
-                let image_ref = format!("localhost/cnb-layer/{digest}");
-                if !ctx
-                    .existing_images
-                    .contains(runtime::normalize_image_ref(&image_ref))
-                {
-                    self.runtime.build_layer_image(layer_dir, &image_ref)?;
-                }
-                let backing = self
-                    .store
-                    .record_shared_image(escaped_bp, layer_name, &digest, &image_ref, layer_toml)?;
-                fs::remove_dir_all(layer_dir).map_err(fsutil::io_err(layer_dir))?;
+                let backing = self.ensure_shared_image(ctx, target, &digest)?;
+                fsutil::remove_dir_all_writable(target.layer_dir)?;
                 backing
             }
         };
 
-        // Store immutable SBOMs alongside the shared entry for cross-project restore.
-        let shared_sboms = self.store.shared_sboms_dir(escaped_bp, layer_name, &digest);
-        if !shared_sboms.exists() {
-            fsutil::copy_layer_sboms(bp_dir, &shared_sboms, layer_name)?;
-        }
-
         Ok(backing)
+    }
+
+    fn ensure_shared_image(
+        &self,
+        ctx: &ExportContext<'_>,
+        target: &LayerExportTarget<'_>,
+        digest: &str,
+    ) -> Result<LayerBacking> {
+        let image_ref = format!("localhost/cnb-layer/{digest}");
+        if !ctx
+            .existing_images
+            .contains(runtime::normalize_image_ref(&image_ref))
+        {
+            self.runtime
+                .build_layer_image(target.layer_dir, &image_ref)?;
+        }
+        self.store.record_shared_image(
+            target.escaped_bp,
+            target.layer_name,
+            digest,
+            &image_ref,
+            target.layer_toml,
+        )
+    }
+
+    fn copy_shared_sboms_if_absent(
+        &self,
+        bp_dir: &Path,
+        escaped_bp: &str,
+        layer_name: &str,
+        digest: &str,
+    ) -> Result<()> {
+        if !fsutil::has_layer_sboms(bp_dir, layer_name)? {
+            return Ok(());
+        }
+        let shared_sboms = self.store.shared_sboms_dir(escaped_bp, layer_name, digest);
+        fsutil::publish_dir_write_once(&shared_sboms, "sboms", |stage_dir| {
+            fsutil::copy_layer_sboms(bp_dir, stage_dir, layer_name)
+        })?;
+        Ok(())
+    }
+}
+
+fn validate_layer_for_export(
+    project: &ProjectPaths,
+    escaped_bp: &str,
+    layer_name: &str,
+) -> Result<LayerToml> {
+    let bp_dir = project.layers_dir.join(escaped_bp);
+    fsutil::ensure_real_dir_or_missing(&bp_dir)?;
+    let toml_path = bp_dir.join(format!("{layer_name}.toml"));
+    let layer_toml: LayerToml = fsutil::read_toml_no_follow(&toml_path)?;
+    let types = layer_toml.flags();
+    let layer_dir = bp_dir.join(layer_name);
+    fsutil::ensure_real_dir_or_missing(&layer_dir)?;
+    // Reject symlinked or non-regular SBOM files uniformly on every export path (including warm cache hits).
+    let _ = fsutil::has_layer_sboms(&bp_dir, layer_name)?;
+
+    if !layer_dir.is_dir() && (types.cache || types.build) && types.launch {
+        let flag = if types.cache {
+            "cache=true"
+        } else {
+            "build=true"
+        };
+        return Err(DaypackError::InvalidConfig(format!(
+            "layer `{escaped_bp}/{layer_name}` declared {flag} and launch=true without a directory"
+        )));
+    }
+    Ok(layer_toml)
+}
+
+fn remove_stale_exported_layer(
+    project: &ProjectPaths,
+    escaped_bp: &str,
+    layer_name: &str,
+) -> Result<()> {
+    let exported_bp = project.exported_bp_dir(escaped_bp);
+    let toml_path = exported_bp.join(format!("{layer_name}.toml"));
+    if toml_path.exists() {
+        fs::remove_file(&toml_path).map_err(fsutil::io_err(&toml_path))?;
+    }
+    fsutil::remove_layer_sboms(&exported_bp, layer_name)?;
+    fsutil::remove_entry_no_follow(&exported_bp.join(layer_name))?;
+    Ok(())
+}
+
+fn load_launch_metadata_no_follow(layers_dir: &Path) -> Result<Vec<LaunchBuildpackMetadata>> {
+    let config_dir = layers_dir.join("config");
+    fsutil::ensure_real_dir_or_missing(&config_dir)?;
+    let meta_path = config_dir.join("metadata.toml");
+    fsutil::ensure_real_file_or_missing(&meta_path)?;
+    if meta_path.is_file() {
+        let meta: LaunchMetadataToml = fsutil::read_toml_no_follow(&meta_path)?;
+        Ok(meta.buildpacks)
+    } else {
+        Ok(Vec::new())
     }
 }
 
 fn load_prior_buildpack_identities(
     layers_dir: &Path,
 ) -> Result<BTreeMap<String, (String, String)>> {
-    let meta_path = layers_dir.join("config/metadata.toml");
     let mut map = BTreeMap::new();
-    if meta_path.is_file() {
-        let meta: LaunchMetadataToml = fsutil::read_toml(&meta_path)?;
-        for bp in meta.buildpacks {
-            map.insert(cnb::escape_buildpack_id(&bp.id), (bp.id, bp.version));
-        }
+    for bp in load_launch_metadata_no_follow(layers_dir)? {
+        map.insert(cnb::escape_buildpack_id(&bp.id), (bp.id, bp.version));
     }
     Ok(map)
+}
+
+fn emit_copy_fallback_warning_once(outcome: CloneOutcome, warned: &mut bool) {
+    if outcome == CloneOutcome::Copied && !*warned {
+        eprintln!(
+            "daypack warning: filesystem does not support CoW reflinks; fell back to full copy for shared cache layer(s)"
+        );
+        *warned = true;
+    }
+}
+
+fn build_exported_layer(
+    target: &LayerExportTarget<'_>,
+    launch: bool,
+    outcome: LayerOutcome,
+    backing: LayerBacking,
+    cache_entry: Option<CacheIndexEntry>,
+) -> ExportedLayer {
+    let mount = launch.then(|| LaunchLayerMount {
+        buildpack: target.escaped_bp.to_string(),
+        layer: target.layer_name.to_string(),
+        backing: backing.clone(),
+    });
+    let report = LayerReport {
+        buildpack: target.escaped_bp.to_string(),
+        layer: target.layer_name.to_string(),
+        launch,
+        outcome,
+        backing,
+    };
+    ExportedLayer {
+        mount,
+        report,
+        cache_entry,
+    }
+}
+
+fn for_each_analyzed_layer(
+    layers_dir: &Path,
+    mut f: impl FnMut(&str, &str, &AnalyzedLayerMetadata) -> Result<()>,
+) -> Result<()> {
+    let analyzed_path = layers_dir.join("analyzed.toml");
+    let analyzed: AnalyzedToml = fsutil::read_toml_no_follow(&analyzed_path)?;
+    if let Some(meta) = analyzed.metadata {
+        for bp in meta.buildpacks {
+            let escaped_bp = cnb::escape_buildpack_id(&bp.key);
+            fsutil::validate_single_component("buildpack id", &escaped_bp)?;
+            for (layer_name, layer) in &bp.layers {
+                if layer.sha.is_empty() {
+                    continue;
+                }
+                fsutil::validate_layer_name(layer_name)?;
+                f(&escaped_bp, layer_name, layer)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn extract_hydration_requests(layers_dir: &Path) -> Result<HydrationRequest> {
+    let mut entries = Vec::new();
+    for_each_analyzed_layer(layers_dir, |escaped_bp, layer_name, layer| {
+        if layer.cache {
+            entries.push(HydrationRequestEntry {
+                buildpack: escaped_bp.to_string(),
+                layer: layer_name.to_string(),
+                id: layer.sha.clone(),
+            });
+        }
+        Ok(())
+    })?;
+    Ok(HydrationRequest { entries })
 }
 
 fn resolve_restored_from_analyzed(
     layers_dir: &Path,
     allowlist: &RestoreAllowlist,
 ) -> Result<BTreeMap<(String, String), LayerBacking>> {
-    let analyzed_path = layers_dir.join("analyzed.toml");
-    let analyzed: AnalyzedToml = fsutil::read_toml(&analyzed_path)?;
     let mut restored = BTreeMap::new();
-
-    if let Some(meta) = analyzed.metadata {
-        for bp in meta.buildpacks {
-            let escaped_bp = cnb::escape_buildpack_id(&bp.key);
-            for (layer_name, layer) in bp.layers {
-                if layer.sha.is_empty() {
-                    continue;
-                }
-                let allow_key = AllowlistKey {
-                    buildpack: escaped_bp.clone(),
-                    layer: layer_name.clone(),
-                    id: layer.sha,
-                };
-                if let Some(backing) = allowlist.get(&allow_key) {
-                    restored.insert((escaped_bp.clone(), layer_name), backing.clone());
-                }
-            }
+    for_each_analyzed_layer(layers_dir, |escaped_bp, layer_name, layer| {
+        if layer.cache {
+            return Ok(());
         }
-    }
-
+        let allow_key = AllowlistKey {
+            buildpack: escaped_bp.to_string(),
+            layer: layer_name.to_string(),
+            id: layer.sha.clone(),
+        };
+        if let Some(entry) = allowlist.get(&allow_key)
+            && !entry.is_cache()
+        {
+            restored.insert(
+                (escaped_bp.to_string(), layer_name.to_string()),
+                entry.backing.clone(),
+            );
+        }
+        Ok(())
+    })?;
     Ok(restored)
 }
 
@@ -1172,6 +1669,7 @@ fn write_or_clear_order_toml(
     buildpacks: Option<&[BuildpackRef]>,
 ) -> Result<()> {
     let order_path = project.layers_dir.join("order.toml");
+    fsutil::ensure_real_file_or_missing(&order_path)?;
     if let Some(bps) = buildpacks {
         let order = cnb::build_order_toml(bps);
         fsutil::write_toml_atomic(&order_path, &order)?;
@@ -1324,7 +1822,7 @@ fn run_creator_lite_container<R: ContainerRuntime>(
     spec: &ContainerSpec,
     creator_image: Option<&str>,
     quiet: bool,
-) -> Result<()> {
+) -> Result<CreatorLiteOutcome> {
     run_creator_lite_container_with_notice(runtime, spec, creator_image, quiet, |msg| {
         eprintln!("{msg}");
     })
@@ -1336,9 +1834,10 @@ fn run_creator_lite_container_with_notice<R: ContainerRuntime>(
     creator_image: Option<&str>,
     quiet: bool,
     mut emit_notice: impl FnMut(&str),
-) -> Result<()> {
+) -> Result<CreatorLiteOutcome> {
     let mut out = runtime.run(spec)?;
     if out.exit_code != 0
+        && out.exit_code != HYDRATION_EXIT_CODE
         && let Some(image_ref) = creator_image
         && let Ok(existing) = runtime.existing_images(&[image_ref.to_string()])
         && !existing.contains(runtime::normalize_image_ref(image_ref))
@@ -1350,22 +1849,26 @@ fn run_creator_lite_container_with_notice<R: ContainerRuntime>(
         out = runtime.run(spec)?;
     }
 
-    if out.exit_code != 0 {
-        let exit_code = out.exit_code;
-        let mut combined = combined_container_output(out);
-        if combined.contains("GLIBC_") || combined.contains("ld-linux") {
-            let musl_target = format!("{}-unknown-linux-musl", std::env::consts::ARCH);
-            combined.push_str(&format!(
-                "\nhint: the host `daypack` binary appears dynamically linked against a newer glibc than the builder image; build a static musl binary (`cargo build --release --target {musl_target}`), pass `--no-creator`, or set `--creator-bin`"
-            ));
-        }
-        return Err(DaypackError::ContainerFailed {
-            command: "creator-lite".to_string(),
-            exit_code: Some(exit_code),
-            stderr: combined,
-        });
+    if out.exit_code == 0 {
+        return Ok(CreatorLiteOutcome::Completed);
     }
-    Ok(())
+    if out.exit_code == HYDRATION_EXIT_CODE {
+        return Ok(CreatorLiteOutcome::NeedsHydration);
+    }
+
+    let exit_code = out.exit_code;
+    let mut combined = combined_container_output(out);
+    if combined.contains("GLIBC_") || combined.contains("ld-linux") {
+        let musl_target = format!("{}-unknown-linux-musl", std::env::consts::ARCH);
+        combined.push_str(&format!(
+            "\nhint: the host `daypack` binary appears dynamically linked against a newer glibc than the builder image; build a static musl binary (`cargo build --release --target {musl_target}`), pass `--no-creator`, or set `--creator-bin`"
+        ));
+    }
+    Err(DaypackError::ContainerFailed {
+        command: "creator-lite".to_string(),
+        exit_code: Some(exit_code),
+        stderr: combined,
+    })
 }
 
 fn run_phase_container<R: ContainerRuntime>(
@@ -1545,9 +2048,10 @@ mod tests {
             share_mode: ShareMode::Bind,
             restored_layers: &BTreeMap::new(),
             existing_images: &BTreeSet::new(),
+            known_cache_states: &BTreeMap::new(),
         };
         let (_m1, _) = dp
-            .phase_export(&ctx1, &ws, cnb::DEFAULT_BASE_IMAGE, &group)
+            .phase_export(&ctx1, &ws, cnb::DEFAULT_BASE_IMAGE, &group, &mut false)
             .unwrap();
 
         // Analyze + Restore before Build 2: scratch + scratch.sbom removed; jq.toml + jq.sbom restored.
@@ -1577,9 +2081,10 @@ mod tests {
             share_mode: ShareMode::Bind,
             restored_layers: &restored,
             existing_images: &BTreeSet::new(),
+            known_cache_states: &BTreeMap::new(),
         };
         let (_m2, reports2) = dp
-            .phase_export(&ctx2, &ws, cnb::DEFAULT_BASE_IMAGE, &group)
+            .phase_export(&ctx2, &ws, cnb::DEFAULT_BASE_IMAGE, &group, &mut false)
             .unwrap();
         assert_eq!(reports2[0].outcome, LayerOutcome::Reused);
 
@@ -1619,8 +2124,36 @@ mod tests {
                 layer: "jq".to_string(),
                 id: "p0".to_string(),
             },
-            LayerBacking::Local {
-                path: PathBuf::from("/legit"),
+            AllowlistEntry {
+                backing: LayerBacking::Local {
+                    path: PathBuf::from("/legit"),
+                },
+                content_path: None,
+                layer_toml: LayerToml::default(),
+                sbom_dir: None,
+            },
+        );
+        allowlist.insert(
+            AllowlistKey {
+                buildpack: "hone_toy-jq".to_string(),
+                layer: "cached-jq".to_string(),
+                id: "s-cache".to_string(),
+            },
+            AllowlistEntry {
+                backing: LayerBacking::Bind {
+                    digest: "dig-cache".to_string(),
+                    path: PathBuf::from("/shared/cached-jq/content"),
+                },
+                content_path: Some(PathBuf::from("/shared/cached-jq/content")),
+                layer_toml: LayerToml {
+                    types: Some(LayerTypes {
+                        launch: false,
+                        build: true,
+                        cache: true,
+                    }),
+                    metadata: toml::Table::new(),
+                },
+                sbom_dir: None,
             },
         );
 
@@ -1655,6 +2188,16 @@ mod tests {
                 build: false,
                 launch: true,
                 cache: false,
+            },
+        );
+        forged_layers.insert(
+            "cached-jq".to_string(),
+            AnalyzedLayerMetadata {
+                sha: "s-cache".to_string(),
+                metadata: toml::Table::new(),
+                build: false,
+                launch: false,
+                cache: true,
             },
         );
 
@@ -1696,6 +2239,124 @@ mod tests {
         assert!(
             resolved.is_empty(),
             "allowlist must reject unknown IDs and valid IDs replayed under another buildpack or layer"
+        );
+    }
+
+    #[test]
+    fn hydrate_from_allowlist_rejects_forged_non_cache_and_cross_scoped_ids() {
+        let root = TestTempDir::new("hydrate-allowlist");
+        let data = root.path().join("data");
+        let ws = root.path().join("ws");
+        let content = root.path().join("shared-content");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&content).unwrap();
+        fs::write(content.join("bin"), "legit-binary").unwrap();
+
+        let store = Store::new(&data);
+        let project = store.project_paths(&ws).unwrap();
+        store.ensure_project_dirs(&project).unwrap();
+        let dp = Daypack::new(store, DummyRuntime);
+
+        let mut allowlist = RestoreAllowlist::new();
+        let cached_layer_toml = |ver: &str| LayerToml {
+            types: Some(LayerTypes {
+                launch: true,
+                build: true,
+                cache: true,
+            }),
+            metadata: make_layer_toml(ver, None).metadata,
+        };
+        allowlist.insert(
+            AllowlistKey {
+                buildpack: "hone_mise".to_string(),
+                layer: "tool-rust".to_string(),
+                id: "s-valid".to_string(),
+            },
+            AllowlistEntry {
+                backing: LayerBacking::Bind {
+                    digest: "dig-valid".to_string(),
+                    path: content.clone(),
+                },
+                content_path: Some(content.clone()),
+                layer_toml: cached_layer_toml("1.82.0"),
+                sbom_dir: None,
+            },
+        );
+        allowlist.insert(
+            AllowlistKey {
+                buildpack: "hone_mise".to_string(),
+                layer: "tool-launch".to_string(),
+                id: "s-non-cache".to_string(),
+            },
+            AllowlistEntry {
+                backing: LayerBacking::Bind {
+                    digest: "dig-launch".to_string(),
+                    path: content.clone(),
+                },
+                content_path: Some(content),
+                layer_toml: make_layer_toml("1.0.0", None),
+                sbom_dir: None,
+            },
+        );
+        allowlist.insert(
+            AllowlistKey {
+                buildpack: "hone_mise".to_string(),
+                layer: "tool-no-content".to_string(),
+                id: "s-no-content".to_string(),
+            },
+            AllowlistEntry {
+                backing: LayerBacking::Bind {
+                    digest: "dig-nc".to_string(),
+                    path: PathBuf::from("/missing"),
+                },
+                content_path: None,
+                layer_toml: cached_layer_toml("1.0.0"),
+                sbom_dir: None,
+            },
+        );
+
+        let requests = vec![
+            // Forged/unknown ID
+            HydrationRequestEntry {
+                buildpack: "hone_mise".to_string(),
+                layer: "tool-rust".to_string(),
+                id: "forged".to_string(),
+            },
+            // Valid ID replayed under wrong buildpack
+            HydrationRequestEntry {
+                buildpack: "hone_other".to_string(),
+                layer: "tool-rust".to_string(),
+                id: "s-valid".to_string(),
+            },
+            // Valid ID replayed under wrong layer
+            HydrationRequestEntry {
+                buildpack: "hone_mise".to_string(),
+                layer: "wrong-layer".to_string(),
+                id: "s-valid".to_string(),
+            },
+            // Non-cache allowlist entry
+            HydrationRequestEntry {
+                buildpack: "hone_mise".to_string(),
+                layer: "tool-launch".to_string(),
+                id: "s-non-cache".to_string(),
+            },
+            // Cache entry with no content_path
+            HydrationRequestEntry {
+                buildpack: "hone_mise".to_string(),
+                layer: "tool-no-content".to_string(),
+                id: "s-no-content".to_string(),
+            },
+        ];
+
+        let mut warned = false;
+        let hydrated = dp
+            .hydrate_from_allowlist(&requests, &allowlist, &project, &mut warned)
+            .unwrap();
+        assert!(hydrated.is_empty());
+        assert!(
+            fsutil::sorted_dir_entries_if_exists(&project.layers_dir)
+                .unwrap()
+                .is_empty()
         );
     }
 
@@ -1925,6 +2586,848 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "container command `creator-lite` failed with exit code 100: detector failed"
+        );
+    }
+
+    #[test]
+    fn export_removes_stale_exported_layer_for_cache_and_build_layers() {
+        let root = TestTempDir::new("stale-exported");
+        let data = root.path().join("data");
+        let ws = root.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        let store = Store::new(&data);
+        let project = store.project_paths(&ws).unwrap();
+        store.ensure_project_dirs(&project).unwrap();
+        let dp = Daypack::new(store, DummyRuntime);
+
+        let bp_dir = project.layers_dir.join("hone_mise");
+        let exp_bp = project.exported_bp_dir("hone_mise");
+        fs::create_dir_all(bp_dir.join("tool/bin")).unwrap();
+        fs::write(bp_dir.join("tool/bin/tool"), "v2").unwrap();
+        fs::create_dir_all(exp_bp.join("tool/old")).unwrap();
+        fs::write(exp_bp.join("tool/old/stale"), "stale").unwrap();
+        fs::write(exp_bp.join("tool.sbom.cdx.json"), "{}").unwrap();
+        fsutil::write_toml_atomic(
+            &exp_bp.join("tool.toml"),
+            &make_layer_toml("1.0", Some(("note", "stale-non-cache"))),
+        )
+        .unwrap();
+
+        // Also seed a stale exported entry for a `build=true, cache=false, launch=true` layer.
+        fs::create_dir_all(bp_dir.join("ephemeral")).unwrap();
+        fs::write(bp_dir.join("ephemeral/tmp"), "x").unwrap();
+        fsutil::write_toml_atomic(
+            &bp_dir.join("ephemeral.toml"),
+            &LayerToml {
+                types: Some(LayerTypes {
+                    launch: true,
+                    build: true,
+                    cache: false,
+                }),
+                metadata: toml::Table::new(),
+            },
+        )
+        .unwrap();
+        fsutil::write_toml_atomic(
+            &exp_bp.join("ephemeral.toml"),
+            &make_layer_toml("0.1", None),
+        )
+        .unwrap();
+
+        let mut meta = toml::Table::new();
+        meta.insert("version".into(), toml::Value::String("2.0".into()));
+        meta.insert("daypack_share".into(), toml::Value::Boolean(true));
+        fsutil::write_toml_atomic(
+            &bp_dir.join("tool.toml"),
+            &LayerToml {
+                types: Some(LayerTypes {
+                    launch: true,
+                    build: true,
+                    cache: true,
+                }),
+                metadata: meta,
+            },
+        )
+        .unwrap();
+
+        let group = GroupToml {
+            group: vec![cnb::GroupElement {
+                id: "hone/mise".to_string(),
+                version: "0.1.0".to_string(),
+                api: Some("0.12".to_string()),
+            }],
+        };
+        let ctx = ExportContext {
+            project: &project,
+            share_mode: ShareMode::Bind,
+            restored_layers: &BTreeMap::new(),
+            existing_images: &BTreeSet::new(),
+            known_cache_states: &BTreeMap::new(),
+        };
+        dp.phase_export(&ctx, &ws, cnb::DEFAULT_BASE_IMAGE, &group, &mut false)
+            .unwrap();
+
+        assert!(!exp_bp.join("tool.toml").exists());
+        assert!(!exp_bp.join("tool.sbom.cdx.json").exists());
+        assert!(!exp_bp.join("tool").exists());
+        assert!(!exp_bp.join("ephemeral.toml").exists());
+    }
+
+    #[test]
+    fn export_single_layer_cache_and_type_matrix() {
+        struct NoopImageRuntime;
+        impl ContainerRuntime for NoopImageRuntime {
+            fn run(&self, _spec: &ContainerSpec) -> Result<crate::runtime::ContainerOutput> {
+                unreachable!()
+            }
+            fn build_layer_image(&self, _layer_dir: &Path, _image_ref: &str) -> Result<()> {
+                Ok(())
+            }
+            fn existing_images(&self, _image_refs: &[String]) -> Result<BTreeSet<String>> {
+                Ok(BTreeSet::new())
+            }
+            fn pull_image(&self, _image_ref: &str) -> Result<()> {
+                unreachable!()
+            }
+        }
+
+        let modes = [ShareMode::Off, ShareMode::Bind, ShareMode::Image];
+        let mut case_idx = 0usize;
+
+        for build in [false, true] {
+            for cache in [false, true] {
+                for launch in [false, true] {
+                    for share in [false, true] {
+                        for share_mode in modes {
+                            for dir_present in [false, true] {
+                                case_idx += 1;
+                                let root = TestTempDir::new(&format!("matrix-{case_idx}"));
+                                let data = root.path().join("data");
+                                let ws = root.path().join("ws");
+                                fs::create_dir_all(&ws).unwrap();
+
+                                let store = Store::new(&data);
+                                let project = store.project_paths(&ws).unwrap();
+                                store.ensure_project_dirs(&project).unwrap();
+                                let dp = Daypack::new(store, NoopImageRuntime);
+
+                                let bp_dir = project.layers_dir.join("hone_bp");
+                                fs::create_dir_all(&bp_dir).unwrap();
+                                if dir_present {
+                                    fs::create_dir_all(bp_dir.join("tool")).unwrap();
+                                    fs::write(bp_dir.join("tool/bin"), "x").unwrap();
+                                }
+
+                                let mut metadata = toml::Table::new();
+                                metadata
+                                    .insert("version".into(), toml::Value::String("1.0".into()));
+                                if share {
+                                    metadata
+                                        .insert("daypack_share".into(), toml::Value::Boolean(true));
+                                }
+                                fsutil::write_toml_atomic(
+                                    &bp_dir.join("tool.toml"),
+                                    &LayerToml {
+                                        types: Some(LayerTypes {
+                                            launch,
+                                            build,
+                                            cache,
+                                        }),
+                                        metadata,
+                                    },
+                                )
+                                .unwrap();
+
+                                // Seed a real prior exported layer directory so error paths prove
+                                // `exported/` is preserved intact when validation fails.
+                                let prior_exported =
+                                    project.exported_bp_dir("hone_bp").join("tool");
+                                fs::create_dir_all(&prior_exported).unwrap();
+                                fs::write(prior_exported.join("prev"), "keep-me").unwrap();
+                                let mut restored = BTreeMap::new();
+                                restored.insert(
+                                    ("hone_bp".to_string(), "tool".to_string()),
+                                    LayerBacking::Local {
+                                        path: prior_exported.clone(),
+                                    },
+                                );
+
+                                let ctx = ExportContext {
+                                    project: &project,
+                                    share_mode,
+                                    restored_layers: &restored,
+                                    existing_images: &BTreeSet::new(),
+                                    known_cache_states: &BTreeMap::new(),
+                                };
+                                let result =
+                                    dp.export_single_layer(&ctx, "hone_bp", "tool", &mut false);
+                                let label = format!(
+                                    "b={build} c={cache} l={launch} share={share} mode={share_mode} dir={dir_present}"
+                                );
+
+                                if !dir_present && (cache || build) {
+                                    if launch {
+                                        assert!(
+                                            matches!(result, Err(DaypackError::InvalidConfig(_))),
+                                            "expected InvalidConfig for {label}, got {result:?}"
+                                        );
+                                        assert!(
+                                            prior_exported.join("prev").is_file(),
+                                            "failed export must leave previous exported/ dir intact for {label}"
+                                        );
+                                    } else {
+                                        assert!(
+                                            matches!(result, Ok(None)),
+                                            "expected Ok(None) for {label}, got {result:?}"
+                                        );
+                                        assert!(
+                                            !prior_exported.exists(),
+                                            "stale exported/ dir must be removed for {label}"
+                                        );
+                                    }
+                                    continue;
+                                }
+
+                                let exported = result.unwrap_or_else(|e| panic!("{label}: {e}"));
+                                let shared_cached = cache && share && share_mode != ShareMode::Off;
+                                if shared_cached {
+                                    let exp = exported.expect(&label);
+                                    assert_eq!(exp.report.launch, launch, "{label}");
+                                    assert_eq!(exp.mount.is_some(), launch, "{label}");
+                                    assert!(exp.cache_entry.is_some(), "{label}");
+                                    assert_eq!(exp.report.outcome, LayerOutcome::Built, "{label}");
+                                } else if !launch {
+                                    assert!(exported.is_none(), "{label}");
+                                } else {
+                                    let exp = exported.expect(&label);
+                                    assert!(exp.mount.is_some(), "{label}");
+                                    assert!(exp.cache_entry.is_none(), "{label}");
+                                    let expected_outcome = if dir_present {
+                                        LayerOutcome::Built
+                                    } else {
+                                        LayerOutcome::Reused
+                                    };
+                                    assert_eq!(exp.report.outcome, expected_outcome, "{label}");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn phase_export_rejects_symlinks_for_bp_layer_toml_and_sbom() {
+        let group = GroupToml {
+            group: vec![cnb::GroupElement {
+                id: "hone/bp".to_string(),
+                version: "0.1.0".to_string(),
+                api: Some("0.12".to_string()),
+            }],
+        };
+
+        let make_env = |tag: &str| {
+            let root = TestTempDir::new(tag);
+            let data = root.path().join("data");
+            let ws = root.path().join("ws");
+            let secret = root.path().join("secret");
+            fs::create_dir_all(&ws).unwrap();
+            fs::create_dir_all(&secret).unwrap();
+            fs::write(secret.join("data"), "sensitive").unwrap();
+            let store = Store::new(&data);
+            let project = store.project_paths(&ws).unwrap();
+            store.ensure_project_dirs(&project).unwrap();
+            let dp = Daypack::new(store, DummyRuntime);
+            (root, ws, secret, project, dp)
+        };
+
+        // 1. Symlinked /layers/<bp>
+        {
+            let (_root, ws, secret, project, dp) = make_env("sym-exp-bp");
+            std::os::unix::fs::symlink(&secret, project.layers_dir.join("hone_bp")).unwrap();
+            let ctx = ExportContext {
+                project: &project,
+                share_mode: ShareMode::Bind,
+                restored_layers: &BTreeMap::new(),
+                existing_images: &BTreeSet::new(),
+                known_cache_states: &BTreeMap::new(),
+            };
+            assert!(matches!(
+                dp.phase_export(&ctx, &ws, cnb::DEFAULT_BASE_IMAGE, &group, &mut false),
+                Err(DaypackError::InvalidConfig(_))
+            ));
+        }
+
+        // 2. Symlinked /layers/<bp>/<layer>.toml
+        {
+            let (_root, ws, secret, project, dp) = make_env("sym-exp-toml");
+            let bp_dir = project.layers_dir.join("hone_bp");
+            fs::create_dir_all(&bp_dir).unwrap();
+            std::os::unix::fs::symlink(secret.join("data"), bp_dir.join("tool.toml")).unwrap();
+            let ctx = ExportContext {
+                project: &project,
+                share_mode: ShareMode::Bind,
+                restored_layers: &BTreeMap::new(),
+                existing_images: &BTreeSet::new(),
+                known_cache_states: &BTreeMap::new(),
+            };
+            assert!(matches!(
+                dp.phase_export(&ctx, &ws, cnb::DEFAULT_BASE_IMAGE, &group, &mut false),
+                Err(DaypackError::InvalidConfig(_))
+            ));
+        }
+
+        // 3. Symlinked /layers/<bp>/<layer>
+        {
+            let (_root, ws, secret, project, dp) = make_env("sym-exp-layer");
+            let bp_dir = project.layers_dir.join("hone_bp");
+            fs::create_dir_all(&bp_dir).unwrap();
+            fsutil::write_toml_atomic(&bp_dir.join("tool.toml"), &make_layer_toml("1.0", None))
+                .unwrap();
+            std::os::unix::fs::symlink(&secret, bp_dir.join("tool")).unwrap();
+            let ctx = ExportContext {
+                project: &project,
+                share_mode: ShareMode::Bind,
+                restored_layers: &BTreeMap::new(),
+                existing_images: &BTreeSet::new(),
+                known_cache_states: &BTreeMap::new(),
+            };
+            assert!(matches!(
+                dp.phase_export(&ctx, &ws, cnb::DEFAULT_BASE_IMAGE, &group, &mut false),
+                Err(DaypackError::InvalidConfig(_))
+            ));
+        }
+
+        // 4. Symlinked /layers/<bp>/<layer>.sbom.cdx.json
+        {
+            let (_root, ws, secret, project, dp) = make_env("sym-exp-sbom");
+            let bp_dir = project.layers_dir.join("hone_bp");
+            fs::create_dir_all(bp_dir.join("tool")).unwrap();
+            fs::write(bp_dir.join("tool/bin"), "ok").unwrap();
+            fsutil::write_toml_atomic(&bp_dir.join("tool.toml"), &make_layer_toml("1.0", None))
+                .unwrap();
+            std::os::unix::fs::symlink(secret.join("data"), bp_dir.join("tool.sbom.cdx.json"))
+                .unwrap();
+            let ctx = ExportContext {
+                project: &project,
+                share_mode: ShareMode::Bind,
+                restored_layers: &BTreeMap::new(),
+                existing_images: &BTreeSet::new(),
+                known_cache_states: &BTreeMap::new(),
+            };
+            assert!(matches!(
+                dp.phase_export(&ctx, &ws, cnb::DEFAULT_BASE_IMAGE, &group, &mut false),
+                Err(DaypackError::InvalidConfig(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn emit_copy_fallback_warning_once_flips_once() {
+        let mut warned = false;
+        emit_copy_fallback_warning_once(CloneOutcome::Reflinked, &mut warned);
+        assert!(!warned);
+        emit_copy_fallback_warning_once(CloneOutcome::Copied, &mut warned);
+        assert!(warned);
+        emit_copy_fallback_warning_once(CloneOutcome::Copied, &mut warned);
+        assert!(warned);
+    }
+
+    #[test]
+    fn phase_analyze_exec_inspect_reject_symlinks_and_clean_readonly_sbom_staging() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = TestTempDir::new("round4-symlinks");
+        let data = root.path().join("data");
+        let ws = root.path().join("ws");
+        let secret = root.path().join("secret");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&secret).unwrap();
+        fs::write(secret.join("secret.toml"), "buildpacks = []\n").unwrap();
+
+        let store = Store::new(&data);
+        let project = store.project_paths(&ws).unwrap();
+        store.ensure_project_dirs(&project).unwrap();
+        let dp = Daypack::new(store.clone(), DummyRuntime);
+
+        // 1. Symlinked /layers/sbom rejected by phase_analyze.
+        std::os::unix::fs::symlink(&secret, project.layers_dir.join("sbom")).unwrap();
+        assert!(matches!(
+            dp.phase_analyze(&project, cnb::DEFAULT_BASE_IMAGE, None, ShareMode::Bind),
+            Err(DaypackError::InvalidConfig(_))
+        ));
+        fs::remove_file(project.layers_dir.join("sbom")).unwrap();
+
+        // 2. Read-only 0555 /layers/sbom/launch cleaned safely without wedging.
+        let launch_staging = project.layers_dir.join("sbom/launch/hone_bp/tool");
+        fs::create_dir_all(&launch_staging).unwrap();
+        fs::write(launch_staging.join("sbom.cdx.json"), "{}").unwrap();
+        fs::set_permissions(
+            project.layers_dir.join("sbom/launch"),
+            fs::Permissions::from_mode(0o555),
+        )
+        .unwrap();
+        dp.phase_analyze(&project, cnb::DEFAULT_BASE_IMAGE, None, ShareMode::Bind)
+            .unwrap();
+        assert!(!project.layers_dir.join("sbom/launch").exists());
+
+        // 3. Symlinked /layers/config/metadata.toml rejected by exec and inspect.
+        store
+            .save_manifest(
+                &project,
+                &ProjectManifest {
+                    image: cnb::DEFAULT_BASE_IMAGE.to_string(),
+                    share_mode: ShareMode::Bind,
+                    workspace: fs::canonicalize(&ws).unwrap(),
+                    layers: Vec::new(),
+                },
+            )
+            .unwrap();
+        fs::create_dir_all(project.layers_dir.join("config")).unwrap();
+        std::os::unix::fs::symlink(
+            secret.join("secret.toml"),
+            project.layers_dir.join("config/metadata.toml"),
+        )
+        .unwrap();
+        assert!(matches!(
+            dp.inspect(&ws),
+            Err(DaypackError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            dp.exec(&ws, &["true".to_string()], ContainerStdio::Capture),
+            Err(DaypackError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn cache_true_launch_false_missing_dir_removes_stale_exported_layer() {
+        let root = TestTempDir::new("missing-cache-stale-exp");
+        let data = root.path().join("data");
+        let ws = root.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        let store = Store::new(&data);
+        let project = store.project_paths(&ws).unwrap();
+        store.ensure_project_dirs(&project).unwrap();
+        let dp = Daypack::new(store, DummyRuntime);
+
+        let bp_dir = project.layers_dir.join("hone_bp");
+        let exp_bp = project.exported_bp_dir("hone_bp");
+        fs::create_dir_all(&bp_dir).unwrap();
+        fs::create_dir_all(exp_bp.join("tool")).unwrap();
+        fs::write(exp_bp.join("tool/old"), "stale").unwrap();
+        fs::write(exp_bp.join("tool.sbom.cdx.json"), "{}").unwrap();
+        fsutil::write_toml_atomic(&exp_bp.join("tool.toml"), &make_layer_toml("1.0", None))
+            .unwrap();
+
+        fsutil::write_toml_atomic(
+            &bp_dir.join("tool.toml"),
+            &LayerToml {
+                types: Some(LayerTypes {
+                    launch: false,
+                    build: true,
+                    cache: true,
+                }),
+                metadata: toml::Table::new(),
+            },
+        )
+        .unwrap();
+
+        let ctx = ExportContext {
+            project: &project,
+            share_mode: ShareMode::Bind,
+            restored_layers: &BTreeMap::new(),
+            existing_images: &BTreeSet::new(),
+            known_cache_states: &BTreeMap::new(),
+        };
+        let exported = dp
+            .export_single_layer(&ctx, "hone_bp", "tool", &mut false)
+            .unwrap();
+        assert!(exported.is_none());
+        assert!(!exp_bp.join("tool").exists());
+        assert!(!exp_bp.join("tool.toml").exists());
+        assert!(!exp_bp.join("tool.sbom.cdx.json").exists());
+    }
+
+    #[test]
+    fn exec_rejects_symlinked_local_layer_backing_with_zero_spawns() {
+        let root = TestTempDir::new("exec-sym-local");
+        let data = root.path().join("data");
+        let ws = root.path().join("ws");
+        let secret = root.path().join("secret");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&secret).unwrap();
+
+        let store = Store::new(&data);
+        let project = store.project_paths(&ws).unwrap();
+        store.ensure_project_dirs(&project).unwrap();
+        // DummyRuntime::run() is unreachable!(), proving 0 container spawns.
+        let dp = Daypack::new(store.clone(), DummyRuntime);
+
+        let canonical_ws = fs::canonicalize(&ws).unwrap();
+        let bp_dir = project.layers_dir.join("hone_bp");
+        let layer_dir = bp_dir.join("tool");
+
+        // 1. Symlinked <layer> directory
+        fs::create_dir_all(&bp_dir).unwrap();
+        std::os::unix::fs::symlink(&secret, &layer_dir).unwrap();
+        store
+            .save_manifest(
+                &project,
+                &ProjectManifest {
+                    image: cnb::DEFAULT_BASE_IMAGE.to_string(),
+                    share_mode: ShareMode::Bind,
+                    workspace: canonical_ws.clone(),
+                    layers: vec![LaunchLayerMount {
+                        buildpack: "hone_bp".to_string(),
+                        layer: "tool".to_string(),
+                        backing: LayerBacking::Local {
+                            path: layer_dir.clone(),
+                        },
+                    }],
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            dp.exec(&ws, &["true".to_string()], ContainerStdio::Capture),
+            Err(DaypackError::InvalidConfig(_))
+        ));
+
+        // 2. Symlinked parent <bp> directory
+        fs::remove_dir_all(&bp_dir).unwrap();
+        std::os::unix::fs::symlink(&secret, &bp_dir).unwrap();
+        assert!(matches!(
+            dp.exec(&ws, &["true".to_string()], ContainerStdio::Capture),
+            Err(DaypackError::InvalidConfig(_))
+        ));
+
+        // 3. Missing local directory
+        fs::remove_file(&bp_dir).unwrap();
+        fs::create_dir_all(&bp_dir).unwrap();
+        assert!(matches!(
+            dp.exec(&ws, &["true".to_string()], ContainerStdio::Capture),
+            Err(DaypackError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn phase_export_rejects_symlink_sbom_on_warm_shared_cache_hit() {
+        let root = TestTempDir::new("warm-sym-sbom");
+        let data = root.path().join("data");
+        let ws = root.path().join("ws");
+        let secret = root.path().join("secret");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&secret).unwrap();
+        fs::write(secret.join("sbom"), "secret").unwrap();
+
+        let store = Store::new(&data);
+        let project = store.project_paths(&ws).unwrap();
+        store.ensure_project_dirs(&project).unwrap();
+        let dp = Daypack::new(store.clone(), DummyRuntime);
+
+        let bp_dir = project.layers_dir.join("hone_bp");
+        fs::create_dir_all(bp_dir.join("tool")).unwrap();
+        fs::write(bp_dir.join("tool/bin"), "v1").unwrap();
+        let mut meta = toml::Table::new();
+        meta.insert("version".into(), toml::Value::String("1.0".into()));
+        meta.insert("daypack_share".into(), toml::Value::Boolean(true));
+        fsutil::write_toml_atomic(
+            &bp_dir.join("tool.toml"),
+            &LayerToml {
+                types: Some(LayerTypes {
+                    launch: true,
+                    build: true,
+                    cache: true,
+                }),
+                metadata: meta,
+            },
+        )
+        .unwrap();
+
+        let group = GroupToml {
+            group: vec![cnb::GroupElement {
+                id: "hone/bp".to_string(),
+                version: "0.1.0".to_string(),
+                api: Some("0.12".to_string()),
+            }],
+        };
+
+        // First export populates cache-index.toml.
+        let ctx1 = ExportContext {
+            project: &project,
+            share_mode: ShareMode::Bind,
+            restored_layers: &BTreeMap::new(),
+            existing_images: &BTreeSet::new(),
+            known_cache_states: &BTreeMap::new(),
+        };
+        dp.phase_export(&ctx1, &ws, cnb::DEFAULT_BASE_IMAGE, &group, &mut false)
+            .unwrap();
+        let known: BTreeMap<(String, String), CacheIndexEntry> = store
+            .load_cache_index(&project)
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(|e| ((e.buildpack.clone(), e.layer.clone()), e))
+            .collect();
+
+        // Inject symlinked SBOM before warm export (would otherwise hit lstat fast-path).
+        std::os::unix::fs::symlink(secret.join("sbom"), bp_dir.join("tool.sbom.cdx.json")).unwrap();
+        let ctx2 = ExportContext {
+            project: &project,
+            share_mode: ShareMode::Bind,
+            restored_layers: &BTreeMap::new(),
+            existing_images: &BTreeSet::new(),
+            known_cache_states: &known,
+        };
+        assert!(matches!(
+            dp.phase_export(&ctx2, &ws, cnb::DEFAULT_BASE_IMAGE, &group, &mut false),
+            Err(DaypackError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn phase_export_rejects_degenerate_toml_stems() {
+        let group = GroupToml {
+            group: vec![cnb::GroupElement {
+                id: "hone/bp".to_string(),
+                version: "0.1.0".to_string(),
+                api: Some("0.12".to_string()),
+            }],
+        };
+
+        for bad_file in [".toml", "..toml", "...toml"] {
+            let root = TestTempDir::new("exp-degen-toml");
+            let data = root.path().join("data");
+            let ws = root.path().join("ws");
+            fs::create_dir_all(&ws).unwrap();
+
+            let store = Store::new(&data);
+            let project = store.project_paths(&ws).unwrap();
+            store.ensure_project_dirs(&project).unwrap();
+            let dp = Daypack::new(store, DummyRuntime);
+
+            let bp_dir = project.layers_dir.join("hone_bp");
+            fs::create_dir_all(&bp_dir).unwrap();
+            fsutil::write_toml_atomic(&bp_dir.join(bad_file), &make_layer_toml("1.0", None))
+                .unwrap();
+
+            let ctx = ExportContext {
+                project: &project,
+                share_mode: ShareMode::Bind,
+                restored_layers: &BTreeMap::new(),
+                existing_images: &BTreeSet::new(),
+                known_cache_states: &BTreeMap::new(),
+            };
+            assert!(
+                matches!(
+                    dp.phase_export(&ctx, &ws, cnb::DEFAULT_BASE_IMAGE, &group, &mut false),
+                    Err(DaypackError::InvalidConfig(_))
+                ),
+                "expected InvalidConfig for `{bad_file}`"
+            );
+        }
+    }
+
+    #[test]
+    fn warm_bind_launch_flip_invalidates_cache_index_and_promotes_new_digest() {
+        let root = TestTempDir::new("launch-flip");
+        let data = root.path().join("data");
+        let ws = root.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        let store = Store::new(&data);
+        let project = store.project_paths(&ws).unwrap();
+        store.ensure_project_dirs(&project).unwrap();
+        let dp = Daypack::new(store.clone(), DummyRuntime);
+
+        let bp_dir = project.layers_dir.join("hone_bp");
+        fs::create_dir_all(bp_dir.join("tool")).unwrap();
+        fs::write(bp_dir.join("tool/bin"), "same-bytes").unwrap();
+        let mut meta = toml::Table::new();
+        meta.insert("version".into(), toml::Value::String("1.0".into()));
+        meta.insert("daypack_share".into(), toml::Value::Boolean(true));
+
+        let group = GroupToml {
+            group: vec![cnb::GroupElement {
+                id: "hone/bp".to_string(),
+                version: "0.1.0".to_string(),
+                api: Some("0.12".to_string()),
+            }],
+        };
+
+        // Build 1: cache=true, launch=false
+        fsutil::write_toml_atomic(
+            &bp_dir.join("tool.toml"),
+            &LayerToml {
+                types: Some(LayerTypes {
+                    launch: false,
+                    build: true,
+                    cache: true,
+                }),
+                metadata: meta.clone(),
+            },
+        )
+        .unwrap();
+        let ctx1 = ExportContext {
+            project: &project,
+            share_mode: ShareMode::Bind,
+            restored_layers: &BTreeMap::new(),
+            existing_images: &BTreeSet::new(),
+            known_cache_states: &BTreeMap::new(),
+        };
+        let (m1, r1) = dp
+            .phase_export(&ctx1, &ws, cnb::DEFAULT_BASE_IMAGE, &group, &mut false)
+            .unwrap();
+        assert!(m1.layers.is_empty());
+        assert_eq!(r1[0].outcome, LayerOutcome::Built);
+        let dig1 = match &r1[0].backing {
+            LayerBacking::Bind { digest, .. } => digest.clone(),
+            other => panic!("expected Bind backing, got {other:?}"),
+        };
+
+        let known: BTreeMap<(String, String), CacheIndexEntry> = store
+            .load_cache_index(&project)
+            .unwrap()
+            .entries
+            .into_iter()
+            .map(|e| ((e.buildpack.clone(), e.layer.clone()), e))
+            .collect();
+
+        // Build 2: flip ONLY launch=false -> launch=true (same bytes, same metadata).
+        fsutil::write_toml_atomic(
+            &bp_dir.join("tool.toml"),
+            &LayerToml {
+                types: Some(LayerTypes {
+                    launch: true,
+                    build: true,
+                    cache: true,
+                }),
+                metadata: meta,
+            },
+        )
+        .unwrap();
+        let ctx2 = ExportContext {
+            project: &project,
+            share_mode: ShareMode::Bind,
+            restored_layers: &BTreeMap::new(),
+            existing_images: &BTreeSet::new(),
+            known_cache_states: &known,
+        };
+        let (m2, r2) = dp
+            .phase_export(&ctx2, &ws, cnb::DEFAULT_BASE_IMAGE, &group, &mut false)
+            .unwrap();
+        assert_eq!(m2.layers.len(), 1);
+        assert_eq!(r2[0].outcome, LayerOutcome::Built);
+        let dig2 = match &r2[0].backing {
+            LayerBacking::Bind { digest, .. } => digest.clone(),
+            other => panic!("expected Bind backing, got {other:?}"),
+        };
+        assert_ne!(
+            dig1, dig2,
+            "flipping launch=false -> launch=true must invalidate cache-index and promote new digest"
+        );
+    }
+
+    #[test]
+    fn phase_export_prevalidates_all_layers_before_mutating_exported() {
+        let root = TestTempDir::new("prevalidate-all");
+        let data = root.path().join("data");
+        let ws = root.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        let store = Store::new(&data);
+        let project = store.project_paths(&ws).unwrap();
+        store.ensure_project_dirs(&project).unwrap();
+        let dp = Daypack::new(store, DummyRuntime);
+
+        let bp_dir = project.layers_dir.join("hone_bp");
+        let exp_bp = project.exported_bp_dir("hone_bp");
+        let group = GroupToml {
+            group: vec![cnb::GroupElement {
+                id: "hone/bp".to_string(),
+                version: "0.1.0".to_string(),
+                api: Some("0.12".to_string()),
+            }],
+        };
+
+        // Build 1: export local launch-only layer `a` into exported/hone_bp/a/.
+        fs::create_dir_all(bp_dir.join("a")).unwrap();
+        fs::write(bp_dir.join("a/bin"), "v1").unwrap();
+        let mut meta_a_local = toml::Table::new();
+        meta_a_local.insert("version".into(), toml::Value::String("1.0".into()));
+        fsutil::write_toml_atomic(
+            &bp_dir.join("a.toml"),
+            &LayerToml {
+                types: Some(LayerTypes {
+                    launch: true,
+                    build: false,
+                    cache: false,
+                }),
+                metadata: meta_a_local,
+            },
+        )
+        .unwrap();
+        let ctx1 = ExportContext {
+            project: &project,
+            share_mode: ShareMode::Bind,
+            restored_layers: &BTreeMap::new(),
+            existing_images: &BTreeSet::new(),
+            known_cache_states: &BTreeMap::new(),
+        };
+        dp.phase_export(&ctx1, &ws, cnb::DEFAULT_BASE_IMAGE, &group, &mut false)
+            .unwrap();
+        assert!(exp_bp.join("a/bin").is_file());
+        assert!(exp_bp.join("a.toml").is_file());
+
+        // Build 2: `a` switches to cache=true (valid dir), `b` declares cache=true,launch=true WITHOUT dir.
+        fs::create_dir_all(bp_dir.join("a")).unwrap();
+        fs::write(bp_dir.join("a/bin"), "v2").unwrap();
+        let mut meta_a_cache = toml::Table::new();
+        meta_a_cache.insert("version".into(), toml::Value::String("2.0".into()));
+        meta_a_cache.insert("daypack_share".into(), toml::Value::Boolean(true));
+        fsutil::write_toml_atomic(
+            &bp_dir.join("a.toml"),
+            &LayerToml {
+                types: Some(LayerTypes {
+                    launch: true,
+                    build: true,
+                    cache: true,
+                }),
+                metadata: meta_a_cache,
+            },
+        )
+        .unwrap();
+        fsutil::write_toml_atomic(
+            &bp_dir.join("b.toml"),
+            &LayerToml {
+                types: Some(LayerTypes {
+                    launch: true,
+                    build: true,
+                    cache: true,
+                }),
+                metadata: toml::Table::new(),
+            },
+        )
+        .unwrap();
+
+        let err = dp
+            .phase_export(&ctx1, &ws, cnb::DEFAULT_BASE_IMAGE, &group, &mut false)
+            .unwrap_err();
+        assert!(matches!(err, DaypackError::InvalidConfig(_)));
+        assert_eq!(
+            fs::read_to_string(exp_bp.join("a/bin")).unwrap(),
+            "v1",
+            "failing layer `b` must not delete prior exported/hone_bp/a/"
+        );
+        assert!(
+            exp_bp.join("a.toml").is_file(),
+            "failing layer `b` must not delete prior exported/hone_bp/a.toml"
+        );
+        assert!(
+            !data.join("shared/hone_bp/a").exists(),
+            "failing layer `b` must not promote layer `a` into shared/"
         );
     }
 }

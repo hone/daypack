@@ -239,13 +239,16 @@ fn build_platform(data_dir: Option<PathBuf>) -> Result<Daypack<PodmanRuntime>, D
 fn execute(cli: Cli) -> Result<i32, DaypackError> {
     match cli.command {
         Command::CreatorLite(args) => {
-            creator::run_creator_lite(&CreatorLiteOptions {
+            let outcome = creator::run_creator_lite(&CreatorLiteOptions {
                 layers_dir: args.layers,
                 cache_dir: args.cache_dir,
                 detector_path: args.detector,
                 builder_path: args.builder,
             })?;
-            Ok(0)
+            Ok(match outcome {
+                creator::CreatorLiteOutcome::Completed => 0,
+                creator::CreatorLiteOutcome::NeedsHydration => creator::HYDRATION_EXIT_CODE,
+            })
         }
         Command::Build(args) => {
             let daypack = build_platform(cli.data_dir)?;
@@ -302,6 +305,19 @@ fn print_build_report(report: &BuildReport) {
             report.timings.export.as_secs_f64() * 1000.0,
             report.timings.total.as_secs_f64() * 1000.0,
         ),
+        BuildPhaseTimings::CreatorLiteHydrated {
+            detect_restore,
+            hydrate,
+            build,
+        } => println!(
+            "  timings:    analyze={:.1}ms detect+restore={:.1}ms hydrate={:.1}ms build={:.1}ms export={:.1}ms total={:.1}ms",
+            report.timings.analyze.as_secs_f64() * 1000.0,
+            detect_restore.as_secs_f64() * 1000.0,
+            hydrate.as_secs_f64() * 1000.0,
+            build.as_secs_f64() * 1000.0,
+            report.timings.export.as_secs_f64() * 1000.0,
+            report.timings.total.as_secs_f64() * 1000.0,
+        ),
         BuildPhaseTimings::Phased {
             detect,
             restore,
@@ -325,11 +341,11 @@ fn print_build_report(report: &BuildReport) {
                 LayerOutcome::Reused => "reused",
                 LayerOutcome::Built => "built",
             };
+            let suffix = if layer.launch { "" } else { ", cache-only" };
             println!(
-                "    - {}/{} [{}] ({})",
+                "    - {}/{} [{outcome}{suffix}] ({})",
                 layer.buildpack,
                 layer.layer,
-                outcome,
                 format_backing(&layer.backing),
             );
         }
