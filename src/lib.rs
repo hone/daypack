@@ -16,9 +16,10 @@ pub mod runtime;
 /// Host filesystem storage for project state and immutable content-addressed shared layers.
 pub mod store;
 
+pub use cnb::{BuildpackId, BuildpackVersion, EnvVarName, EscapedBuildpackId, LayerName};
 pub use creator::{
     CreatorLiteOptions, CreatorLiteOutcome, HYDRATION_EXIT_CODE, HydrationRequest,
-    HydrationRequestEntry, SharedLayerEntry, SharedLayersToml,
+    HydrationRequestEntry, RestoreHandle, SharedLayerEntry, SharedLayersToml,
 };
 pub use error::{DaypackError, Result};
 pub use lifecycle::{
@@ -30,6 +31,7 @@ pub use runtime::{
     PodmanRuntime, normalize_image_ref,
 };
 pub use store::{
-    CacheIndex, CacheIndexEntry, CloneOutcome, LaunchLayerMount, LayerBacking, ProjectLock,
-    ProjectManifest, ProjectPaths, ShareMode, SharedLayer, Store,
+    CacheIndex, CacheIndexEntry, CloneOutcome, LaunchLayerMount, LayerBacking, LayerDigest,
+    LstatTreeHash, MetadataHash, ProjectLock, ProjectManifest, ProjectPaths, ShareMode,
+    SharedLayer, SharedLayerKey, Store,
 };

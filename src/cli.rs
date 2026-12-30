@@ -4,10 +4,10 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
 
-use daypack::cnb::{self, CliBuildOverrides};
+use daypack::cnb::CliBuildOverrides;
 use daypack::{
     BuildOptions, BuildPhaseTimings, BuildReport, ContainerStdio, CreatorLiteOptions, CreatorMode,
-    Daypack, DaypackError, InspectReport, LayerBacking, LayerOutcome, PodmanRuntime,
+    Daypack, DaypackError, EnvVarName, InspectReport, LayerBacking, LayerOutcome, PodmanRuntime,
     ResolvedCreator, ShareMode, Store, creator, default_creator_image,
 };
 
@@ -58,7 +58,7 @@ struct BuildArgs {
 
     /// Build-time environment variable (`KEY=VALUE`) written to /platform/env.
     #[arg(short = 'e', long = "env", value_parser = parse_env_pair)]
-    env: Vec<(String, String)>,
+    env: Vec<(EnvVarName, String)>,
 
     /// Layer sharing strategy for `daypack_share = true` layers (default: bind).
     #[arg(long, value_enum, default_value_t = ShareMode::Bind)]
@@ -202,12 +202,12 @@ struct CreatorLiteArgs {
     builder: PathBuf,
 }
 
-fn parse_env_pair(raw: &str) -> Result<(String, String), String> {
+fn parse_env_pair(raw: &str) -> Result<(EnvVarName, String), String> {
     let Some((k, v)) = raw.split_once('=') else {
         return Err(format!("expected KEY=VALUE, got `{raw}`"));
     };
-    cnb::validate_env_name(k).map_err(|err| err.to_string())?;
-    Ok((k.to_string(), v.to_string()))
+    let name = EnvVarName::new(k).map_err(|err| err.to_string())?;
+    Ok((name, v.to_string()))
 }
 
 pub fn run() -> ExitCode {
@@ -253,7 +253,7 @@ fn execute(cli: Cli) -> Result<i32, DaypackError> {
         Command::Build(args) => {
             let daypack = build_platform(cli.data_dir)?;
             let creator_mode = resolve_cli_creator_mode(&args)?;
-            let env: BTreeMap<String, String> = args.env.into_iter().collect();
+            let env: BTreeMap<EnvVarName, String> = args.env.into_iter().collect();
             let report = daypack.build(&BuildOptions {
                 workspace: cli.workspace,
                 overrides: CliBuildOverrides {
@@ -393,15 +393,12 @@ fn format_backing(backing: &LayerBacking) -> String {
         LayerBacking::Bind { digest, path } => {
             format!(
                 "shared:bind {} -> {}",
-                &digest[..digest.len().min(12)],
+                &digest.to_hex()[..12],
                 path.display()
             )
         }
         LayerBacking::Image { digest, reference } => {
-            format!(
-                "shared:image {} -> {reference}",
-                &digest[..digest.len().min(12)]
-            )
+            format!("shared:image {} -> {reference}", &digest.to_hex()[..12])
         }
     }
 }

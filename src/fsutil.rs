@@ -11,6 +11,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use sha2::{Digest, Sha256};
 
+use crate::cnb::{EscapedBuildpackId, LayerName};
 use crate::error::{DaypackError, Result};
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -121,7 +122,7 @@ where
         DaypackError::InvalidConfig(format!("destination path has no parent: {}", dst.display()))
     })?;
     fs::create_dir_all(parent).map_err(io_err(parent))?;
-    if dst.exists() {
+    if lstat_expect(dst, ExpectedKind::Dir, true, "directory")?.is_some() {
         return Ok(None);
     }
 
@@ -136,7 +137,7 @@ where
 
     if let Err(err) = fs::rename(&stage_dir, dst) {
         let _ = remove_dir_all_writable(&stage_dir);
-        if dst.is_dir() {
+        if lstat_expect(dst, ExpectedKind::Dir, true, "directory")?.is_some() {
             return Ok(None);
         }
         return Err(io_err(dst)(err));
@@ -350,42 +351,13 @@ pub(crate) fn status_exit_code(status: ExitStatus) -> i32 {
     }
 }
 
-/// Validates that `name` is a non-empty single normal path component (no `/`, `..`, `.`, or absolute prefix).
-pub(crate) fn validate_single_component(label: &str, name: &str) -> Result<()> {
-    use std::path::Component;
-
-    if name.is_empty() {
-        return Err(DaypackError::InvalidConfig(format!(
-            "invalid {label}: must not be empty"
-        )));
-    }
-    let mut comps = Path::new(name).components();
-    match (comps.next(), comps.next()) {
-        (Some(Component::Normal(part)), None) if part == std::ffi::OsStr::new(name) => Ok(()),
-        _ => Err(DaypackError::InvalidConfig(format!(
-            "invalid {label} `{name}`: expected a single normal path component"
-        ))),
-    }
-}
-
-/// Validates that a CNB layer name is a single normal path component and not a reserved stem.
-pub(crate) fn validate_layer_name(name: &str) -> Result<()> {
-    validate_single_component("layer name", name)?;
-    if matches!(name, "store" | "launch" | "build") {
-        return Err(DaypackError::InvalidConfig(format!(
-            "invalid layer name `{name}`: reserved CNB filename"
-        )));
-    }
-    Ok(())
-}
-
 /// Extracts `<layer>` from a `<layer>.toml` filename, ignoring CNB reserved files (`store`, `launch`, `build`).
-pub(crate) fn layer_name_from_toml(file_name: &str) -> Option<&str> {
+pub(crate) fn layer_name_from_toml(file_name: &str) -> Option<Result<LayerName>> {
     let stem = file_name.strip_suffix(".toml")?;
-    if matches!(stem, "store" | "launch" | "build") {
+    if crate::cnb::is_reserved_layer_stem(stem) {
         return None;
     }
-    Some(stem)
+    Some(LayerName::new(stem))
 }
 
 fn read_real_file_no_follow(path: &Path) -> Result<Option<Vec<u8>>> {
@@ -398,7 +370,10 @@ fn read_real_file_no_follow(path: &Path) -> Result<Option<Vec<u8>>> {
     fs::read(path).map(Some).map_err(io_err(path))
 }
 
-fn list_layer_sbom_paths_no_follow(dir: &Path, layer: &str) -> Result<Vec<(String, PathBuf)>> {
+fn list_layer_sbom_paths_no_follow(
+    dir: &Path,
+    layer: &LayerName,
+) -> Result<Vec<(String, PathBuf)>> {
     let prefix = format!("{layer}.sbom.");
     let mut out = Vec::new();
     for entry in sorted_dir_entries_if_exists(dir)? {
@@ -415,7 +390,7 @@ fn list_layer_sbom_paths_no_follow(dir: &Path, layer: &str) -> Result<Vec<(Strin
 
 /// Returns `true` if `dir` contains at least one real `<layer>.sbom.<ext>` file.
 /// Rejects symlinked or non-regular SBOM entries.
-pub(crate) fn has_layer_sboms(dir: &Path, layer: &str) -> Result<bool> {
+pub(crate) fn has_layer_sboms(dir: &Path, layer: &LayerName) -> Result<bool> {
     Ok(!list_layer_sbom_paths_no_follow(dir, layer)?.is_empty())
 }
 
@@ -424,8 +399,8 @@ pub(crate) fn has_layer_sboms(dir: &Path, layer: &str) -> Result<bool> {
 pub(crate) fn stage_layer_sboms_to_launch(
     src_dir: &Path,
     sbom_launch_root: &Path,
-    escaped_bp: &str,
-    layer: &str,
+    escaped_bp: &EscapedBuildpackId,
+    layer: &LayerName,
 ) -> Result<()> {
     let prefix = format!("{layer}.sbom.");
     for entry in sorted_dir_entries_if_exists(src_dir)? {
@@ -448,7 +423,11 @@ pub(crate) fn stage_layer_sboms_to_launch(
 
 /// Copies every `sbom.<ext>` file from CNB launch SBOM staging (`staging_dir`) into
 /// `<bp_dir>/<layer>.sbom.<ext>`. Rejects symlinked SBOM files.
-pub(crate) fn restore_launch_sboms(staging_dir: &Path, bp_dir: &Path, layer: &str) -> Result<()> {
+pub(crate) fn restore_launch_sboms(
+    staging_dir: &Path,
+    bp_dir: &Path,
+    layer: &LayerName,
+) -> Result<()> {
     for entry in sorted_dir_entries_if_exists(staging_dir)? {
         let name = entry.file_name().to_string_lossy().to_string();
         let Some(ext) = name.strip_prefix("sbom.") else {
@@ -467,7 +446,7 @@ pub(crate) fn restore_launch_sboms(staging_dir: &Path, bp_dir: &Path, layer: &st
 /// Reads every `<layer>.sbom.<ext>` file from `dir` into memory, rejecting symlinks.
 pub(crate) fn read_layer_sboms_no_follow(
     dir: &Path,
-    layer: &str,
+    layer: &LayerName,
 ) -> Result<Vec<(String, Vec<u8>)>> {
     let mut out = Vec::new();
     for (name, path) in list_layer_sbom_paths_no_follow(dir, layer)? {
@@ -479,7 +458,7 @@ pub(crate) fn read_layer_sboms_no_follow(
 
 /// Copies every `<layer>.sbom.<ext>` file from `src_dir` into `dst_dir` (atomically).
 /// Rejects symlinked SBOM files.
-pub(crate) fn copy_layer_sboms(src_dir: &Path, dst_dir: &Path, layer: &str) -> Result<()> {
+pub(crate) fn copy_layer_sboms(src_dir: &Path, dst_dir: &Path, layer: &LayerName) -> Result<()> {
     for (name, bytes) in read_layer_sboms_no_follow(src_dir, layer)? {
         atomic_write(&dst_dir.join(&name), &bytes)?;
     }
@@ -487,7 +466,7 @@ pub(crate) fn copy_layer_sboms(src_dir: &Path, dst_dir: &Path, layer: &str) -> R
 }
 
 /// Removes every `<layer>.sbom.<ext>` file in `dir`.
-pub(crate) fn remove_layer_sboms(dir: &Path, layer: &str) -> Result<()> {
+pub(crate) fn remove_layer_sboms(dir: &Path, layer: &LayerName) -> Result<()> {
     let prefix = format!("{layer}.sbom.");
     for entry in sorted_dir_entries_if_exists(dir)? {
         let path = entry.path();
@@ -615,9 +594,9 @@ fn reflink_file_linux(src_path: &Path, dst_path: &Path) -> Result<bool> {
     Err(io_err(dst_path)(err))
 }
 
-/// Computes a deterministic SHA-256 hex fingerprint over `dir` using only `lstat` metadata
+/// Computes a deterministic 32-byte SHA-256 fingerprint over `dir` using only `lstat` metadata
 /// (never follows symlinks, never opens regular files, and excludes `atime`).
-pub(crate) fn fingerprint_dir_lstat(dir: &Path) -> Result<String> {
+pub(crate) fn fingerprint_dir_lstat(dir: &Path) -> Result<crate::store::LstatTreeHash> {
     let root_meta = fs::symlink_metadata(dir).map_err(io_err(dir))?;
     if !root_meta.file_type().is_dir() {
         return Err(DaypackError::InvalidConfig(format!(
@@ -628,7 +607,9 @@ pub(crate) fn fingerprint_dir_lstat(dir: &Path) -> Result<String> {
     let mut hasher = Sha256::new();
     feed_lstat_entry(&mut hasher, b"D", b"", &root_meta);
     fingerprint_dir_recursive(dir, Path::new(""), &mut hasher)?;
-    Ok(hex_encode(&hasher.finalize()))
+    Ok(crate::store::LstatTreeHash::from_bytes(
+        hasher.finalize().into(),
+    ))
 }
 
 fn fingerprint_dir_recursive(root: &Path, rel: &Path, hasher: &mut Sha256) -> Result<()> {
@@ -678,15 +659,6 @@ fn feed_lstat_entry(hasher: &mut Sha256, tag: &[u8; 1], rel_bytes: &[u8], meta: 
 fn feed_bytes(hasher: &mut Sha256, bytes: &[u8]) {
     hasher.update((bytes.len() as u64).to_le_bytes());
     hasher.update(bytes);
-}
-
-pub(crate) fn hex_encode(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
 }
 
 #[cfg(test)]
@@ -850,7 +822,7 @@ mod tests {
         std::os::unix::fs::symlink("sub/file.txt", dir.join("link")).unwrap();
 
         let fp1 = fingerprint_dir_lstat(&dir).unwrap();
-        assert_eq!(fp1.len(), 64);
+        assert_eq!(fp1.to_hex().len(), 64);
 
         // Reading the file may update `atime` only; fingerprint must remain identical.
         thread::sleep(Duration::from_millis(15));
@@ -1006,24 +978,9 @@ mod tests {
         fs::write(&secret, b"secret").unwrap();
         std::os::unix::fs::symlink(&secret, bp_dir.join("tool.sbom.cdx.json")).unwrap();
 
-        let err = has_layer_sboms(&bp_dir, "tool").unwrap_err();
+        let tool = LayerName::new("tool").unwrap();
+        let err = has_layer_sboms(&bp_dir, &tool).unwrap_err();
         assert!(matches!(err, DaypackError::InvalidConfig(_)));
-    }
-
-    #[test]
-    fn validate_single_component_rejects_trailing_separators_and_reserved() {
-        assert!(validate_layer_name("tool-rust").is_ok());
-        for bad in [
-            "", ".", "..", "foo/", "foo/.", "store/", "launch/", "build/", "/abs", "a/b",
-        ] {
-            assert!(
-                matches!(
-                    validate_layer_name(bad),
-                    Err(DaypackError::InvalidConfig(_))
-                ),
-                "expected InvalidConfig for `{bad}`"
-            );
-        }
     }
 
     #[test]

@@ -7,20 +7,22 @@ use std::time::{Duration, Instant};
 
 use crate::cnb::{
     self, AnalyzedBuildpackMetadata, AnalyzedLayerMetadata, AnalyzedLayersMetadata,
-    AnalyzedRunImage, AnalyzedToml, BuildpackRef, CliBuildOverrides, GroupToml,
-    LaunchBuildpackMetadata, LaunchMetadataToml, LayerToml, TargetData,
+    AnalyzedRunImage, AnalyzedToml, BuildpackId, BuildpackRef, CliBuildOverrides, EnvVarName,
+    EscapedBuildpackId, GroupToml, LaunchBuildpackMetadata, LaunchMetadataToml, LayerName,
+    LayerToml, TargetData,
 };
 use crate::creator::{
     self, CONTAINER_CACHE_DIR, CONTAINER_DAYPACK_IMAGE_DIR, CONTAINER_DAYPACK_IMAGE_ENTRYPOINT,
     CONTAINER_DAYPACK_PATH, CreatorLiteOutcome, HYDRATION_EXIT_CODE, HydrationRequest,
-    HydrationRequestEntry, SHARED_LAYERS_FILENAME, SharedLayerEntry, SharedLayersToml,
+    HydrationRequestEntry, RestoreHandle, SHARED_LAYERS_FILENAME, SharedLayerEntry,
+    SharedLayersToml,
 };
 use crate::error::{DaypackError, Result};
 use crate::fsutil;
 use crate::runtime::{self, ContainerRuntime, ContainerSpec, ContainerStdio, MountKind, MountSpec};
 use crate::store::{
     self, CacheIndex, CacheIndexEntry, CloneOutcome, LaunchLayerMount, LayerBacking,
-    ProjectManifest, ProjectPaths, ShareMode, SharedLayer, Store,
+    ProjectManifest, ProjectPaths, ShareMode, SharedLayer, SharedLayerKey, Store,
 };
 
 static TEMP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -82,9 +84,9 @@ pub enum LayerOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LayerReport {
     /// Escaped buildpack ID.
-    pub buildpack: String,
+    pub buildpack: EscapedBuildpackId,
     /// Layer name.
-    pub layer: String,
+    pub layer: LayerName,
     /// Whether this layer is included in `manifest.toml` for `launch` (`launch = true`).
     pub launch: bool,
     /// Whether the layer was reused or freshly built.
@@ -176,9 +178,9 @@ pub struct InspectReport {
 /// `(buildpack, layer)` can never be replayed under a different buildpack or layer.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct AllowlistKey {
-    buildpack: String,
-    layer: String,
-    id: String,
+    buildpack: EscapedBuildpackId,
+    layer: LayerName,
+    id: RestoreHandle,
 }
 
 struct AllowlistEntry {
@@ -199,7 +201,7 @@ type RestoreAllowlist = BTreeMap<AllowlistKey, AllowlistEntry>;
 #[derive(Default)]
 struct AnalyzeState {
     allowlist: RestoreAllowlist,
-    seen_backings: BTreeMap<(String, String), Vec<LayerBacking>>,
+    seen_backings: BTreeMap<(EscapedBuildpackId, LayerName), Vec<LayerBacking>>,
 }
 
 /// Host-side state prepared by Phase 1 (`analyze`) and consumed by `creator-lite` and `export`.
@@ -209,7 +211,7 @@ struct AnalyzeOutput {
     /// Normalized local layer image references fetched once in `ShareMode::Image`.
     existing_images: BTreeSet<String>,
     /// Disposable `lstat` cache index loaded from `projects/<hash>/cache-index.toml`.
-    prior_cache_index: BTreeMap<(String, String), CacheIndexEntry>,
+    prior_cache_index: BTreeMap<(EscapedBuildpackId, LayerName), CacheIndexEntry>,
     /// Optional ephemeral RO `CNB_CACHE_DIR` (`shared-layers.toml` + `sboms/`).
     cache_dir: Option<TempDirGuard>,
 }
@@ -236,9 +238,9 @@ struct BuildContainerInputs<'a> {
 struct ExportContext<'a> {
     project: &'a ProjectPaths,
     share_mode: ShareMode,
-    restored_layers: &'a BTreeMap<(String, String), LayerBacking>,
+    restored_layers: &'a BTreeMap<(EscapedBuildpackId, LayerName), LayerBacking>,
     existing_images: &'a BTreeSet<String>,
-    known_cache_states: &'a BTreeMap<(String, String), CacheIndexEntry>,
+    known_cache_states: &'a BTreeMap<(EscapedBuildpackId, LayerName), CacheIndexEntry>,
 }
 
 #[derive(Debug)]
@@ -248,12 +250,12 @@ struct ExportedLayer {
     cache_entry: Option<CacheIndexEntry>,
 }
 
-struct LayerExportTarget<'a> {
-    bp_dir: &'a Path,
-    escaped_bp: &'a str,
-    layer_name: &'a str,
-    layer_dir: &'a Path,
-    layer_toml: &'a LayerToml,
+struct ValidatedExportLayer {
+    bp_dir: PathBuf,
+    escaped_bp: EscapedBuildpackId,
+    layer_name: LayerName,
+    layer_dir: PathBuf,
+    layer_toml: LayerToml,
 }
 
 /// Top-level `daypack` CNB platform orchestrator (`analyze` → `creator-lite` → `export` + `launch`, `inspect`, and `clean`).
@@ -717,8 +719,10 @@ impl<R: ContainerRuntime> Daypack<R> {
         };
 
         let prior_bp_info = load_prior_buildpack_identities(&project.layers_dir)?;
-        let mut prior_by_bp: BTreeMap<String, BTreeMap<String, AnalyzedLayerMetadata>> =
-            BTreeMap::new();
+        let mut prior_by_bp: BTreeMap<
+            EscapedBuildpackId,
+            BTreeMap<LayerName, AnalyzedLayerMetadata>,
+        > = BTreeMap::new();
         let mut prior_seq = 0usize;
 
         for mount in &manifest.layers {
@@ -732,7 +736,7 @@ impl<R: ContainerRuntime> Daypack<R> {
             if info.layer_toml.flags().cache {
                 continue;
             }
-            let id = format!("p{prior_seq}");
+            let id = RestoreHandle::Prior(prior_seq);
             prior_seq += 1;
 
             if let Some(sbom_dir) = &info.sbom_dir {
@@ -748,7 +752,7 @@ impl<R: ContainerRuntime> Daypack<R> {
                 AllowlistKey {
                     buildpack: mount.buildpack.clone(),
                     layer: mount.layer.clone(),
-                    id: id.clone(),
+                    id,
                 },
                 AllowlistEntry {
                     backing: info.backing.clone(),
@@ -769,7 +773,7 @@ impl<R: ContainerRuntime> Daypack<R> {
                 .insert(
                     mount.layer.clone(),
                     AnalyzedLayerMetadata {
-                        sha: id,
+                        sha: id.to_string(),
                         metadata: info.layer_toml.metadata,
                         build: false,
                         launch: true,
@@ -782,20 +786,18 @@ impl<R: ContainerRuntime> Daypack<R> {
             return Ok(None);
         }
 
-        let buildpacks = prior_by_bp
-            .into_iter()
-            .map(|(escaped_bp, layers)| {
-                let (key, version) = prior_bp_info
-                    .get(&escaped_bp)
-                    .cloned()
-                    .unwrap_or_else(|| (escaped_bp, String::new()));
-                AnalyzedBuildpackMetadata {
-                    key,
-                    version,
-                    layers,
-                }
-            })
-            .collect();
+        let mut buildpacks = Vec::with_capacity(prior_by_bp.len());
+        for (escaped_bp, layers) in prior_by_bp {
+            let (key, version) = match prior_bp_info.get(&escaped_bp) {
+                Some((id, ver)) => (id.clone(), ver.clone()),
+                None => (BuildpackId::new(escaped_bp.as_str())?, String::new()),
+            };
+            buildpacks.push(AnalyzedBuildpackMetadata {
+                key,
+                version,
+                layers,
+            });
+        }
         Ok(Some(AnalyzedLayersMetadata { buildpacks }))
     }
 
@@ -814,7 +816,7 @@ impl<R: ContainerRuntime> Daypack<R> {
         let mut shared_seq = 0usize;
 
         for shared in all_shared {
-            let key = (shared.buildpack.clone(), shared.layer.clone());
+            let key = (shared.key.buildpack.clone(), shared.key.layer.clone());
             if state
                 .seen_backings
                 .get(&key)
@@ -828,21 +830,19 @@ impl<R: ContainerRuntime> Daypack<R> {
                 continue;
             }
 
-            let id = format!("s{shared_seq}");
+            let id = RestoreHandle::Shared(shared_seq);
             shared_seq += 1;
 
-            let sbom_src =
-                self.store
-                    .shared_sboms_dir(&shared.buildpack, &shared.layer, &shared.digest);
-            let has_sboms = fsutil::has_layer_sboms(&sbom_src, &shared.layer)?;
+            let sbom_src = self.store.shared_sboms_dir(&shared.key);
+            let has_sboms = fsutil::has_layer_sboms(&sbom_src, &shared.key.layer)?;
             let sbom_rel = has_sboms.then(|| format!("sboms/{id}"));
 
             let is_cache = shared.is_cache();
             state.allowlist.insert(
                 AllowlistKey {
-                    buildpack: shared.buildpack.clone(),
-                    layer: shared.layer.clone(),
-                    id: id.clone(),
+                    buildpack: shared.key.buildpack.clone(),
+                    layer: shared.key.layer.clone(),
+                    id,
                 },
                 AllowlistEntry {
                     backing: shared.backing.clone(),
@@ -860,8 +860,8 @@ impl<R: ContainerRuntime> Daypack<R> {
             shared_entries.push((
                 SharedLayerEntry {
                     id,
-                    buildpack: shared.buildpack,
-                    name: shared.layer,
+                    buildpack: shared.key.buildpack,
+                    name: shared.key.layer,
                     cache: is_cache,
                     sbom_dir: sbom_rel,
                     metadata: shared.layer_toml.metadata,
@@ -919,19 +919,19 @@ impl<R: ContainerRuntime> Daypack<R> {
                     sbom_dir: project_sbom_dir.is_dir().then_some(project_sbom_dir),
                 }))
             }
-            LayerBacking::Bind { digest, path } => {
-                if share_mode != ShareMode::Bind || !path.is_dir() {
+            LayerBacking::Bind { path, .. } => {
+                if share_mode != ShareMode::Bind || !store::is_real_dir_no_follow(path) {
                     return Ok(None);
                 }
-                self.load_shared_prior_info(mount, digest, &project_toml, &project_sbom_dir)
+                self.load_shared_prior_info(mount, &project_toml, &project_sbom_dir)
             }
-            LayerBacking::Image { digest, reference } => {
+            LayerBacking::Image { reference, .. } => {
                 if share_mode != ShareMode::Image
                     || !existing_images.contains(runtime::normalize_image_ref(reference))
                 {
                     return Ok(None);
                 }
-                self.load_shared_prior_info(mount, digest, &project_toml, &project_sbom_dir)
+                self.load_shared_prior_info(mount, &project_toml, &project_sbom_dir)
             }
         }
     }
@@ -939,13 +939,13 @@ impl<R: ContainerRuntime> Daypack<R> {
     fn load_shared_prior_info(
         &self,
         mount: &LaunchLayerMount,
-        digest: &str,
         project_toml: &Path,
         project_sbom_dir: &Path,
     ) -> Result<Option<PriorLayerInfo>> {
-        let shared_toml = self
-            .store
-            .shared_layer_toml_path(&mount.buildpack, &mount.layer, digest);
+        let Some(key) = mount.shared_key() else {
+            return Ok(None);
+        };
+        let shared_toml = self.store.shared_layer_toml_path(&key);
         let toml_path = if project_toml.is_file() {
             project_toml
         } else if shared_toml.is_file() {
@@ -953,9 +953,7 @@ impl<R: ContainerRuntime> Daypack<R> {
         } else {
             return Ok(None);
         };
-        let shared_sboms = self
-            .store
-            .shared_sboms_dir(&mount.buildpack, &mount.layer, digest);
+        let shared_sboms = self.store.shared_sboms_dir(&key);
         let sbom_dir = if fsutil::has_layer_sboms(project_sbom_dir, &mount.layer)? {
             Some(project_sbom_dir.to_path_buf())
         } else if fsutil::has_layer_sboms(&shared_sboms, &mount.layer)? {
@@ -976,13 +974,13 @@ impl<R: ContainerRuntime> Daypack<R> {
         allowlist: &RestoreAllowlist,
         project: &ProjectPaths,
         warned_copy_fallback: &mut bool,
-    ) -> Result<BTreeMap<(String, String), CacheIndexEntry>> {
+    ) -> Result<BTreeMap<(EscapedBuildpackId, LayerName), CacheIndexEntry>> {
         let mut hydrated = BTreeMap::new();
         for req in requests {
             let allow_key = AllowlistKey {
                 buildpack: req.buildpack.clone(),
                 layer: req.layer.clone(),
-                id: req.id.clone(),
+                id: req.id,
             };
             let Some(entry) = allowlist.get(&allow_key) else {
                 eprintln!(
@@ -1021,9 +1019,7 @@ impl<R: ContainerRuntime> Daypack<R> {
             let lstat_tree_hash = fsutil::fingerprint_dir_lstat(&layer_dir)?;
             let metadata_hash = store::hash_layer_metadata(&entry.layer_toml)?;
             let digest = match &entry.backing {
-                LayerBacking::Bind { digest, .. } | LayerBacking::Image { digest, .. } => {
-                    digest.clone()
-                }
+                LayerBacking::Bind { digest, .. } | LayerBacking::Image { digest, .. } => *digest,
                 LayerBacking::Local { .. } => {
                     return Err(DaypackError::InvalidConfig(format!(
                         "allowlisted shared cache layer `{}/{}` unexpectedly has local backing",
@@ -1059,10 +1055,9 @@ impl<R: ContainerRuntime> Daypack<R> {
 
         // Pass 1 (read-only): validate every buildpack and layer in `group` before mutating
         // `exported/` or `shared/`, so a later layer error cannot corrupt earlier exports.
-        let mut validated: Vec<(String, String, LayerToml)> = Vec::new();
+        let mut validated: Vec<ValidatedExportLayer> = Vec::new();
         for elem in &group.group {
-            let escaped_bp = cnb::escape_buildpack_id(&elem.id);
-            fsutil::validate_single_component("buildpack id", &escaped_bp)?;
+            let escaped_bp = elem.id.escaped();
             let bp_dir = ctx.project.layers_dir.join(&escaped_bp);
             fsutil::ensure_real_dir_or_missing(&bp_dir)?;
             for entry in fsutil::sorted_dir_entries_if_exists(&bp_dir)? {
@@ -1070,7 +1065,7 @@ impl<R: ContainerRuntime> Daypack<R> {
                 let Some(layer_name) = fsutil::layer_name_from_toml(&name) else {
                     continue;
                 };
-                fsutil::validate_layer_name(layer_name)?;
+                let layer_name = layer_name?;
                 let path = entry.path();
                 let meta = fs::symlink_metadata(&path).map_err(fsutil::io_err(&path))?;
                 if meta.file_type().is_symlink() {
@@ -1082,24 +1077,18 @@ impl<R: ContainerRuntime> Daypack<R> {
                 if !meta.file_type().is_file() {
                     continue;
                 }
-                let layer_toml = validate_layer_for_export(ctx.project, &escaped_bp, layer_name)?;
-                validated.push((escaped_bp.clone(), layer_name.to_string(), layer_toml));
+                validated.push(validate_layer_for_export(
+                    ctx.project,
+                    escaped_bp.clone(),
+                    layer_name,
+                )?);
             }
         }
 
         // Pass 2 (mutating): export each pre-validated layer reusing the parsed `LayerToml`.
-        for (escaped_bp, layer_name, layer_toml) in validated {
-            let bp_dir = ctx.project.layers_dir.join(&escaped_bp);
-            let layer_dir = bp_dir.join(&layer_name);
-            let target = LayerExportTarget {
-                bp_dir: &bp_dir,
-                escaped_bp: &escaped_bp,
-                layer_name: &layer_name,
-                layer_dir: &layer_dir,
-                layer_toml: &layer_toml,
-            };
+        for target in &validated {
             if let Some(exported) =
-                self.export_validated_layer(ctx, &target, warned_copy_fallback)?
+                self.export_validated_layer(ctx, target, warned_copy_fallback)?
             {
                 if let Some(mount) = exported.mount {
                     manifest_layers.push(mount);
@@ -1132,27 +1121,19 @@ impl<R: ContainerRuntime> Daypack<R> {
     fn export_single_layer(
         &self,
         ctx: &ExportContext<'_>,
-        escaped_bp: &str,
-        layer_name: &str,
+        escaped_bp: &EscapedBuildpackId,
+        layer_name: &LayerName,
         warned_copy_fallback: &mut bool,
     ) -> Result<Option<ExportedLayer>> {
-        let layer_toml = validate_layer_for_export(ctx.project, escaped_bp, layer_name)?;
-        let bp_dir = ctx.project.layers_dir.join(escaped_bp);
-        let layer_dir = bp_dir.join(layer_name);
-        let target = LayerExportTarget {
-            bp_dir: &bp_dir,
-            escaped_bp,
-            layer_name,
-            layer_dir: &layer_dir,
-            layer_toml: &layer_toml,
-        };
+        let target =
+            validate_layer_for_export(ctx.project, escaped_bp.clone(), layer_name.clone())?;
         self.export_validated_layer(ctx, &target, warned_copy_fallback)
     }
 
     fn export_validated_layer(
         &self,
         ctx: &ExportContext<'_>,
-        target: &LayerExportTarget<'_>,
+        target: &ValidatedExportLayer,
         warned_copy_fallback: &mut bool,
     ) -> Result<Option<ExportedLayer>> {
         let types = target.layer_toml.flags();
@@ -1160,7 +1141,7 @@ impl<R: ContainerRuntime> Daypack<R> {
         // Missing non-launch `cache = true` / `build = true` layer directories: clean stale
         // `exported/` and skip (launch-required missing dirs were already rejected in Pass 1).
         if !target.layer_dir.is_dir() && types.cache && !types.launch {
-            remove_stale_exported_layer(ctx.project, target.escaped_bp, target.layer_name)?;
+            remove_stale_exported_layer(ctx.project, &target.escaped_bp, &target.layer_name)?;
             eprintln!(
                 "daypack warning: layer {}/{} declared cache=true without a directory; skipping",
                 target.escaped_bp, target.layer_name
@@ -1170,7 +1151,7 @@ impl<R: ContainerRuntime> Daypack<R> {
 
         let is_reusable_launch = !types.build && !types.cache && types.launch;
         if !is_reusable_launch {
-            remove_stale_exported_layer(ctx.project, target.escaped_bp, target.layer_name)?;
+            remove_stale_exported_layer(ctx.project, &target.escaped_bp, &target.layer_name)?;
         }
 
         // Shared `cache = true` fast-path (supports both `launch = true` and `launch = false`).
@@ -1187,7 +1168,7 @@ impl<R: ContainerRuntime> Daypack<R> {
             return Ok(None);
         }
 
-        let key = (target.escaped_bp.to_string(), target.layer_name.to_string());
+        let key = (target.escaped_bp.clone(), target.layer_name.clone());
 
         let (outcome, backing) = if !target.layer_dir.exists() {
             let Some(existing) = ctx.restored_layers.get(&key) else {
@@ -1200,10 +1181,10 @@ impl<R: ContainerRuntime> Daypack<R> {
             // Persist any post-rebuild metadata/SBOM updates per spec/buildpack.md:321-322.
             persist_project_layer_metadata(
                 ctx.project,
-                target.bp_dir,
-                target.escaped_bp,
-                target.layer_name,
-                target.layer_toml,
+                &target.bp_dir,
+                &target.escaped_bp,
+                &target.layer_name,
+                &target.layer_toml,
             )?;
             (LayerOutcome::Reused, existing.clone())
         } else if target.layer_toml.is_daypack_shareable()
@@ -1213,25 +1194,25 @@ impl<R: ContainerRuntime> Daypack<R> {
             let backing = self.export_shared_layer(ctx, target)?;
             persist_project_layer_metadata(
                 ctx.project,
-                target.bp_dir,
-                target.escaped_bp,
-                target.layer_name,
-                target.layer_toml,
+                &target.bp_dir,
+                &target.escaped_bp,
+                &target.layer_name,
+                &target.layer_toml,
             )?;
             (LayerOutcome::Built, backing)
         } else if is_reusable_launch {
             let backing = self.store.store_local_exported(
                 ctx.project,
-                target.escaped_bp,
-                target.layer_name,
-                target.layer_dir,
+                &target.escaped_bp,
+                &target.layer_name,
+                &target.layer_dir,
             )?;
             persist_project_layer_metadata(
                 ctx.project,
-                target.bp_dir,
-                target.escaped_bp,
-                target.layer_name,
-                target.layer_toml,
+                &target.bp_dir,
+                &target.escaped_bp,
+                &target.layer_name,
+                &target.layer_toml,
             )?;
             (LayerOutcome::Built, backing)
         } else {
@@ -1239,7 +1220,7 @@ impl<R: ContainerRuntime> Daypack<R> {
             (
                 LayerOutcome::Built,
                 LayerBacking::Local {
-                    path: target.layer_dir.to_path_buf(),
+                    path: target.layer_dir.clone(),
                 },
             )
         };
@@ -1256,21 +1237,19 @@ impl<R: ContainerRuntime> Daypack<R> {
     fn export_cached_shared_layer(
         &self,
         ctx: &ExportContext<'_>,
-        target: &LayerExportTarget<'_>,
+        target: &ValidatedExportLayer,
         warned_copy_fallback: &mut bool,
     ) -> Result<ExportedLayer> {
         let launch = target.layer_toml.flags().launch;
-        let key = (target.escaped_bp.to_string(), target.layer_name.to_string());
-        let lstat_tree_hash = fsutil::fingerprint_dir_lstat(target.layer_dir)?;
-        let metadata_hash = store::hash_layer_metadata(target.layer_toml)?;
-        let cache_hit = ctx.known_cache_states.get(&key).and_then(|known| {
+        let map_key = (target.escaped_bp.clone(), target.layer_name.clone());
+        let lstat_tree_hash = fsutil::fingerprint_dir_lstat(&target.layer_dir)?;
+        let metadata_hash = store::hash_layer_metadata(&target.layer_toml)?;
+        let cache_hit = ctx.known_cache_states.get(&map_key).and_then(|known| {
             if known.lstat_tree_hash != lstat_tree_hash || known.metadata_hash != metadata_hash {
                 return None;
             }
             let backing = self.store.resolve_shared_backing(
-                target.escaped_bp,
-                target.layer_name,
-                &known.digest,
+                &known.key(),
                 ctx.share_mode,
                 launch,
                 ctx.existing_images,
@@ -1281,32 +1260,27 @@ impl<R: ContainerRuntime> Daypack<R> {
         let (outcome, backing, cache_entry) = if let Some((backing, entry)) = cache_hit {
             (LayerOutcome::Reused, backing, entry)
         } else {
-            let digest = Store::hash_layer(target.layer_dir, target.layer_toml)?;
+            let digest = Store::hash_layer(&target.layer_dir, &target.layer_toml)?;
+            let shared_key =
+                SharedLayerKey::new(target.escaped_bp.clone(), target.layer_name.clone(), digest);
             // Publish SBOMs before writing `layer.toml` (the commit marker read by `list_shared_layers`).
-            self.copy_shared_sboms_if_absent(
-                target.bp_dir,
-                target.escaped_bp,
-                target.layer_name,
-                &digest,
-            )?;
+            self.copy_shared_sboms_if_absent(&target.bp_dir, &shared_key)?;
             let (bind_backing, clone_outcome) = self.store.store_shared_bind_cow(
-                target.escaped_bp,
-                target.layer_name,
-                &digest,
-                target.layer_dir,
-                target.layer_toml,
+                &shared_key,
+                &target.layer_dir,
+                &target.layer_toml,
             )?;
             emit_copy_fallback_warning_once(clone_outcome, warned_copy_fallback);
 
             let backing = if ctx.share_mode == ShareMode::Image && launch {
-                self.ensure_shared_image(ctx, target, &digest)?
+                self.ensure_shared_image(ctx, target, &shared_key)?
             } else {
                 bind_backing
             };
 
             let entry = CacheIndexEntry {
-                buildpack: target.escaped_bp.to_string(),
-                layer: target.layer_name.to_string(),
+                buildpack: target.escaped_bp.clone(),
+                layer: target.layer_name.clone(),
                 digest,
                 metadata_hash,
                 lstat_tree_hash,
@@ -1326,28 +1300,22 @@ impl<R: ContainerRuntime> Daypack<R> {
     fn export_shared_layer(
         &self,
         ctx: &ExportContext<'_>,
-        target: &LayerExportTarget<'_>,
+        target: &ValidatedExportLayer,
     ) -> Result<LayerBacking> {
-        let digest = Store::hash_layer(target.layer_dir, target.layer_toml)?;
+        let digest = Store::hash_layer(&target.layer_dir, &target.layer_toml)?;
+        let shared_key =
+            SharedLayerKey::new(target.escaped_bp.clone(), target.layer_name.clone(), digest);
         // Publish SBOMs before writing `layer.toml` (the commit marker read by `list_shared_layers`).
-        self.copy_shared_sboms_if_absent(
-            target.bp_dir,
-            target.escaped_bp,
-            target.layer_name,
-            &digest,
-        )?;
+        self.copy_shared_sboms_if_absent(&target.bp_dir, &shared_key)?;
         let backing = match ctx.share_mode {
             ShareMode::Off => unreachable!(),
-            ShareMode::Bind => self.store.store_shared_bind(
-                target.escaped_bp,
-                target.layer_name,
-                &digest,
-                target.layer_dir,
-                target.layer_toml,
-            )?,
+            ShareMode::Bind => {
+                self.store
+                    .store_shared_bind(&shared_key, &target.layer_dir, &target.layer_toml)?
+            }
             ShareMode::Image => {
-                let backing = self.ensure_shared_image(ctx, target, &digest)?;
-                fsutil::remove_dir_all_writable(target.layer_dir)?;
+                let backing = self.ensure_shared_image(ctx, target, &shared_key)?;
+                fsutil::remove_dir_all_writable(&target.layer_dir)?;
                 backing
             }
         };
@@ -1358,39 +1326,28 @@ impl<R: ContainerRuntime> Daypack<R> {
     fn ensure_shared_image(
         &self,
         ctx: &ExportContext<'_>,
-        target: &LayerExportTarget<'_>,
-        digest: &str,
+        target: &ValidatedExportLayer,
+        key: &SharedLayerKey,
     ) -> Result<LayerBacking> {
-        let image_ref = format!("localhost/cnb-layer/{digest}");
+        let image_ref = format!("localhost/cnb-layer/{}", key.digest);
         if !ctx
             .existing_images
             .contains(runtime::normalize_image_ref(&image_ref))
         {
             self.runtime
-                .build_layer_image(target.layer_dir, &image_ref)?;
+                .build_layer_image(&target.layer_dir, &image_ref)?;
         }
-        self.store.record_shared_image(
-            target.escaped_bp,
-            target.layer_name,
-            digest,
-            &image_ref,
-            target.layer_toml,
-        )
+        self.store
+            .record_shared_image(key, &image_ref, &target.layer_toml)
     }
 
-    fn copy_shared_sboms_if_absent(
-        &self,
-        bp_dir: &Path,
-        escaped_bp: &str,
-        layer_name: &str,
-        digest: &str,
-    ) -> Result<()> {
-        if !fsutil::has_layer_sboms(bp_dir, layer_name)? {
+    fn copy_shared_sboms_if_absent(&self, bp_dir: &Path, key: &SharedLayerKey) -> Result<()> {
+        if !fsutil::has_layer_sboms(bp_dir, &key.layer)? {
             return Ok(());
         }
-        let shared_sboms = self.store.shared_sboms_dir(escaped_bp, layer_name, digest);
+        let shared_sboms = self.store.shared_sboms_dir(key);
         fsutil::publish_dir_write_once(&shared_sboms, "sboms", |stage_dir| {
-            fsutil::copy_layer_sboms(bp_dir, stage_dir, layer_name)
+            fsutil::copy_layer_sboms(bp_dir, stage_dir, &key.layer)
         })?;
         Ok(())
     }
@@ -1398,18 +1355,18 @@ impl<R: ContainerRuntime> Daypack<R> {
 
 fn validate_layer_for_export(
     project: &ProjectPaths,
-    escaped_bp: &str,
-    layer_name: &str,
-) -> Result<LayerToml> {
-    let bp_dir = project.layers_dir.join(escaped_bp);
+    escaped_bp: EscapedBuildpackId,
+    layer_name: LayerName,
+) -> Result<ValidatedExportLayer> {
+    let bp_dir = project.layers_dir.join(&escaped_bp);
     fsutil::ensure_real_dir_or_missing(&bp_dir)?;
     let toml_path = bp_dir.join(format!("{layer_name}.toml"));
     let layer_toml: LayerToml = fsutil::read_toml_no_follow(&toml_path)?;
     let types = layer_toml.flags();
-    let layer_dir = bp_dir.join(layer_name);
+    let layer_dir = bp_dir.join(&layer_name);
     fsutil::ensure_real_dir_or_missing(&layer_dir)?;
     // Reject symlinked or non-regular SBOM files uniformly on every export path (including warm cache hits).
-    let _ = fsutil::has_layer_sboms(&bp_dir, layer_name)?;
+    let _ = fsutil::has_layer_sboms(&bp_dir, &layer_name)?;
 
     if !layer_dir.is_dir() && (types.cache || types.build) && types.launch {
         let flag = if types.cache {
@@ -1421,13 +1378,19 @@ fn validate_layer_for_export(
             "layer `{escaped_bp}/{layer_name}` declared {flag} and launch=true without a directory"
         )));
     }
-    Ok(layer_toml)
+    Ok(ValidatedExportLayer {
+        bp_dir,
+        escaped_bp,
+        layer_name,
+        layer_dir,
+        layer_toml,
+    })
 }
 
 fn remove_stale_exported_layer(
     project: &ProjectPaths,
-    escaped_bp: &str,
-    layer_name: &str,
+    escaped_bp: &EscapedBuildpackId,
+    layer_name: &LayerName,
 ) -> Result<()> {
     let exported_bp = project.exported_bp_dir(escaped_bp);
     let toml_path = exported_bp.join(format!("{layer_name}.toml"));
@@ -1454,10 +1417,10 @@ fn load_launch_metadata_no_follow(layers_dir: &Path) -> Result<Vec<LaunchBuildpa
 
 fn load_prior_buildpack_identities(
     layers_dir: &Path,
-) -> Result<BTreeMap<String, (String, String)>> {
+) -> Result<BTreeMap<EscapedBuildpackId, (BuildpackId, String)>> {
     let mut map = BTreeMap::new();
     for bp in load_launch_metadata_no_follow(layers_dir)? {
-        map.insert(cnb::escape_buildpack_id(&bp.id), (bp.id, bp.version));
+        map.insert(bp.id.escaped(), (bp.id, bp.version));
     }
     Ok(map)
 }
@@ -1472,20 +1435,20 @@ fn emit_copy_fallback_warning_once(outcome: CloneOutcome, warned: &mut bool) {
 }
 
 fn build_exported_layer(
-    target: &LayerExportTarget<'_>,
+    target: &ValidatedExportLayer,
     launch: bool,
     outcome: LayerOutcome,
     backing: LayerBacking,
     cache_entry: Option<CacheIndexEntry>,
 ) -> ExportedLayer {
     let mount = launch.then(|| LaunchLayerMount {
-        buildpack: target.escaped_bp.to_string(),
-        layer: target.layer_name.to_string(),
+        buildpack: target.escaped_bp.clone(),
+        layer: target.layer_name.clone(),
         backing: backing.clone(),
     });
     let report = LayerReport {
-        buildpack: target.escaped_bp.to_string(),
-        layer: target.layer_name.to_string(),
+        buildpack: target.escaped_bp.clone(),
+        layer: target.layer_name.clone(),
         launch,
         outcome,
         backing,
@@ -1499,20 +1462,24 @@ fn build_exported_layer(
 
 fn for_each_analyzed_layer(
     layers_dir: &Path,
-    mut f: impl FnMut(&str, &str, &AnalyzedLayerMetadata) -> Result<()>,
+    mut f: impl FnMut(
+        &EscapedBuildpackId,
+        &LayerName,
+        &AnalyzedLayerMetadata,
+        Option<RestoreHandle>,
+    ) -> Result<()>,
 ) -> Result<()> {
     let analyzed_path = layers_dir.join("analyzed.toml");
     let analyzed: AnalyzedToml = fsutil::read_toml_no_follow(&analyzed_path)?;
     if let Some(meta) = analyzed.metadata {
         for bp in meta.buildpacks {
-            let escaped_bp = cnb::escape_buildpack_id(&bp.key);
-            fsutil::validate_single_component("buildpack id", &escaped_bp)?;
+            let escaped_bp = bp.key.escaped();
             for (layer_name, layer) in &bp.layers {
                 if layer.sha.is_empty() {
                     continue;
                 }
-                fsutil::validate_layer_name(layer_name)?;
-                f(&escaped_bp, layer_name, layer)?;
+                let handle = layer.sha.parse::<RestoreHandle>().ok();
+                f(&escaped_bp, layer_name, layer, handle)?;
             }
         }
     }
@@ -1521,14 +1488,22 @@ fn for_each_analyzed_layer(
 
 fn extract_hydration_requests(layers_dir: &Path) -> Result<HydrationRequest> {
     let mut entries = Vec::new();
-    for_each_analyzed_layer(layers_dir, |escaped_bp, layer_name, layer| {
-        if layer.cache {
-            entries.push(HydrationRequestEntry {
-                buildpack: escaped_bp.to_string(),
-                layer: layer_name.to_string(),
-                id: layer.sha.clone(),
-            });
+    for_each_analyzed_layer(layers_dir, |escaped_bp, layer_name, layer, handle| {
+        if !layer.cache {
+            return Ok(());
         }
+        let Some(id) = handle else {
+            eprintln!(
+                "daypack warning: ignoring unauthorized hydration request for {escaped_bp}/{layer_name} (id={:?})",
+                layer.sha
+            );
+            return Ok(());
+        };
+        entries.push(HydrationRequestEntry {
+            buildpack: escaped_bp.clone(),
+            layer: layer_name.clone(),
+            id,
+        });
         Ok(())
     })?;
     Ok(HydrationRequest { entries })
@@ -1537,22 +1512,25 @@ fn extract_hydration_requests(layers_dir: &Path) -> Result<HydrationRequest> {
 fn resolve_restored_from_analyzed(
     layers_dir: &Path,
     allowlist: &RestoreAllowlist,
-) -> Result<BTreeMap<(String, String), LayerBacking>> {
+) -> Result<BTreeMap<(EscapedBuildpackId, LayerName), LayerBacking>> {
     let mut restored = BTreeMap::new();
-    for_each_analyzed_layer(layers_dir, |escaped_bp, layer_name, layer| {
+    for_each_analyzed_layer(layers_dir, |escaped_bp, layer_name, layer, handle| {
         if layer.cache {
             return Ok(());
         }
+        let Some(id) = handle else {
+            return Ok(());
+        };
         let allow_key = AllowlistKey {
-            buildpack: escaped_bp.to_string(),
-            layer: layer_name.to_string(),
-            id: layer.sha.clone(),
+            buildpack: escaped_bp.clone(),
+            layer: layer_name.clone(),
+            id,
         };
         if let Some(entry) = allowlist.get(&allow_key)
             && !entry.is_cache()
         {
             restored.insert(
-                (escaped_bp.to_string(), layer_name.to_string()),
+                (escaped_bp.clone(), layer_name.clone()),
                 entry.backing.clone(),
             );
         }
@@ -1641,8 +1619,8 @@ fn validate_creator_binary(path: &Path, label: &str) -> Result<PathBuf> {
 fn persist_project_layer_metadata(
     project: &ProjectPaths,
     bp_dir: &Path,
-    escaped_bp: &str,
-    layer_name: &str,
+    escaped_bp: &EscapedBuildpackId,
+    layer_name: &LayerName,
     layer_toml: &LayerToml,
 ) -> Result<()> {
     let exported_toml = project.exported_layer_toml_path(escaped_bp, layer_name);
@@ -1723,7 +1701,7 @@ fn common_build_env_and_mounts(
             } = bp
             {
                 let dst = PathBuf::from("/cnb/buildpacks")
-                    .join(cnb::escape_buildpack_id(id))
+                    .join(id.escaped())
                     .join(version);
                 mounts.push(MountSpec {
                     kind: MountKind::Bind {
@@ -1896,12 +1874,11 @@ fn host_oci_arch() -> &'static str {
     }
 }
 
-fn create_temp_platform_dir(env: &BTreeMap<String, String>) -> Result<TempDirGuard> {
+fn create_temp_platform_dir(env: &BTreeMap<EnvVarName, String>) -> Result<TempDirGuard> {
     let guard = TempDirGuard::create("daypack-platform")?;
     let env_dir = guard.path().join("env");
     fs::create_dir_all(&env_dir).map_err(fsutil::io_err(&env_dir))?;
     for (k, v) in env {
-        cnb::validate_env_name(k)?;
         let file_path = env_dir.join(k);
         fs::write(&file_path, v).map_err(fsutil::io_err(&file_path))?;
     }
@@ -1935,6 +1912,7 @@ impl Drop for TempDirGuard {
 mod tests {
     use super::*;
     use crate::cnb::LayerTypes;
+    use crate::store::LayerDigest;
 
     static LIFECYCLE_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -2035,7 +2013,7 @@ mod tests {
 
         let group = GroupToml {
             group: vec![cnb::GroupElement {
-                id: "hone/toy-jq".to_string(),
+                id: BuildpackId::new("hone/toy-jq").unwrap(),
                 version: "0.1.0".to_string(),
                 api: Some("0.12".to_string()),
             }],
@@ -2120,9 +2098,9 @@ mod tests {
         let mut allowlist = RestoreAllowlist::new();
         allowlist.insert(
             AllowlistKey {
-                buildpack: "hone_toy-jq".to_string(),
-                layer: "jq".to_string(),
-                id: "p0".to_string(),
+                buildpack: EscapedBuildpackId::new("hone_toy-jq").unwrap(),
+                layer: LayerName::new("jq").unwrap(),
+                id: RestoreHandle::Prior(0),
             },
             AllowlistEntry {
                 backing: LayerBacking::Local {
@@ -2135,13 +2113,13 @@ mod tests {
         );
         allowlist.insert(
             AllowlistKey {
-                buildpack: "hone_toy-jq".to_string(),
-                layer: "cached-jq".to_string(),
-                id: "s-cache".to_string(),
+                buildpack: EscapedBuildpackId::new("hone_toy-jq").unwrap(),
+                layer: LayerName::new("cached-jq").unwrap(),
+                id: RestoreHandle::Shared(0),
             },
             AllowlistEntry {
                 backing: LayerBacking::Bind {
-                    digest: "dig-cache".to_string(),
+                    digest: LayerDigest::from_bytes([0xc0; 32]),
                     path: PathBuf::from("/shared/cached-jq/content"),
                 },
                 content_path: Some(PathBuf::from("/shared/cached-jq/content")),
@@ -2159,7 +2137,7 @@ mod tests {
 
         let mut wrong_layer = BTreeMap::new();
         wrong_layer.insert(
-            "other-layer".to_string(),
+            LayerName::new("other-layer").unwrap(),
             AnalyzedLayerMetadata {
                 sha: "p0".to_string(),
                 metadata: toml::Table::new(),
@@ -2170,7 +2148,7 @@ mod tests {
         );
         let mut wrong_bp_layers = BTreeMap::new();
         wrong_bp_layers.insert(
-            "jq".to_string(),
+            LayerName::new("jq").unwrap(),
             AnalyzedLayerMetadata {
                 sha: "p0".to_string(),
                 metadata: toml::Table::new(),
@@ -2181,7 +2159,7 @@ mod tests {
         );
         let mut forged_layers = BTreeMap::new();
         forged_layers.insert(
-            "jq".to_string(),
+            LayerName::new("jq").unwrap(),
             AnalyzedLayerMetadata {
                 sha: "forged-id".to_string(),
                 metadata: toml::Table::new(),
@@ -2191,9 +2169,9 @@ mod tests {
             },
         );
         forged_layers.insert(
-            "cached-jq".to_string(),
+            LayerName::new("cached-jq").unwrap(),
             AnalyzedLayerMetadata {
-                sha: "s-cache".to_string(),
+                sha: "s0".to_string(),
                 metadata: toml::Table::new(),
                 build: false,
                 launch: false,
@@ -2214,19 +2192,19 @@ mod tests {
                 buildpacks: vec![
                     // Valid ID replayed under wrong layer name
                     AnalyzedBuildpackMetadata {
-                        key: "hone/toy-jq".to_string(),
+                        key: BuildpackId::new("hone/toy-jq").unwrap(),
                         version: "0.1.0".to_string(),
                         layers: wrong_layer,
                     },
                     // Valid ID replayed under wrong buildpack
                     AnalyzedBuildpackMetadata {
-                        key: "hone/other-bp".to_string(),
+                        key: BuildpackId::new("hone/other-bp").unwrap(),
                         version: "0.1.0".to_string(),
                         layers: wrong_bp_layers,
                     },
                     // Unknown/forged ID under right buildpack & layer
                     AnalyzedBuildpackMetadata {
-                        key: "hone/toy-jq".to_string(),
+                        key: BuildpackId::new("hone/toy-jq").unwrap(),
                         version: "0.1.0".to_string(),
                         layers: forged_layers,
                     },
@@ -2268,13 +2246,13 @@ mod tests {
         };
         allowlist.insert(
             AllowlistKey {
-                buildpack: "hone_mise".to_string(),
-                layer: "tool-rust".to_string(),
-                id: "s-valid".to_string(),
+                buildpack: EscapedBuildpackId::new("hone_mise").unwrap(),
+                layer: LayerName::new("tool-rust").unwrap(),
+                id: RestoreHandle::Shared(0),
             },
             AllowlistEntry {
                 backing: LayerBacking::Bind {
-                    digest: "dig-valid".to_string(),
+                    digest: LayerDigest::from_bytes([0x01; 32]),
                     path: content.clone(),
                 },
                 content_path: Some(content.clone()),
@@ -2284,13 +2262,13 @@ mod tests {
         );
         allowlist.insert(
             AllowlistKey {
-                buildpack: "hone_mise".to_string(),
-                layer: "tool-launch".to_string(),
-                id: "s-non-cache".to_string(),
+                buildpack: EscapedBuildpackId::new("hone_mise").unwrap(),
+                layer: LayerName::new("tool-launch").unwrap(),
+                id: RestoreHandle::Shared(1),
             },
             AllowlistEntry {
                 backing: LayerBacking::Bind {
-                    digest: "dig-launch".to_string(),
+                    digest: LayerDigest::from_bytes([0x02; 32]),
                     path: content.clone(),
                 },
                 content_path: Some(content),
@@ -2300,13 +2278,13 @@ mod tests {
         );
         allowlist.insert(
             AllowlistKey {
-                buildpack: "hone_mise".to_string(),
-                layer: "tool-no-content".to_string(),
-                id: "s-no-content".to_string(),
+                buildpack: EscapedBuildpackId::new("hone_mise").unwrap(),
+                layer: LayerName::new("tool-no-content").unwrap(),
+                id: RestoreHandle::Shared(2),
             },
             AllowlistEntry {
                 backing: LayerBacking::Bind {
-                    digest: "dig-nc".to_string(),
+                    digest: LayerDigest::from_bytes([0x03; 32]),
                     path: PathBuf::from("/missing"),
                 },
                 content_path: None,
@@ -2318,33 +2296,33 @@ mod tests {
         let requests = vec![
             // Forged/unknown ID
             HydrationRequestEntry {
-                buildpack: "hone_mise".to_string(),
-                layer: "tool-rust".to_string(),
-                id: "forged".to_string(),
+                buildpack: EscapedBuildpackId::new("hone_mise").unwrap(),
+                layer: LayerName::new("tool-rust").unwrap(),
+                id: RestoreHandle::Shared(99),
             },
             // Valid ID replayed under wrong buildpack
             HydrationRequestEntry {
-                buildpack: "hone_other".to_string(),
-                layer: "tool-rust".to_string(),
-                id: "s-valid".to_string(),
+                buildpack: EscapedBuildpackId::new("hone_other").unwrap(),
+                layer: LayerName::new("tool-rust").unwrap(),
+                id: RestoreHandle::Shared(0),
             },
             // Valid ID replayed under wrong layer
             HydrationRequestEntry {
-                buildpack: "hone_mise".to_string(),
-                layer: "wrong-layer".to_string(),
-                id: "s-valid".to_string(),
+                buildpack: EscapedBuildpackId::new("hone_mise").unwrap(),
+                layer: LayerName::new("wrong-layer").unwrap(),
+                id: RestoreHandle::Shared(0),
             },
             // Non-cache allowlist entry
             HydrationRequestEntry {
-                buildpack: "hone_mise".to_string(),
-                layer: "tool-launch".to_string(),
-                id: "s-non-cache".to_string(),
+                buildpack: EscapedBuildpackId::new("hone_mise").unwrap(),
+                layer: LayerName::new("tool-launch").unwrap(),
+                id: RestoreHandle::Shared(1),
             },
             // Cache entry with no content_path
             HydrationRequestEntry {
-                buildpack: "hone_mise".to_string(),
-                layer: "tool-no-content".to_string(),
-                id: "s-no-content".to_string(),
+                buildpack: EscapedBuildpackId::new("hone_mise").unwrap(),
+                layer: LayerName::new("tool-no-content").unwrap(),
+                id: RestoreHandle::Shared(2),
             },
         ];
 
@@ -2602,7 +2580,7 @@ mod tests {
         let dp = Daypack::new(store, DummyRuntime);
 
         let bp_dir = project.layers_dir.join("hone_mise");
-        let exp_bp = project.exported_bp_dir("hone_mise");
+        let exp_bp = project.exported_bp_dir(&EscapedBuildpackId::new("hone_mise").unwrap());
         fs::create_dir_all(bp_dir.join("tool/bin")).unwrap();
         fs::write(bp_dir.join("tool/bin/tool"), "v2").unwrap();
         fs::create_dir_all(exp_bp.join("tool/old")).unwrap();
@@ -2653,7 +2631,7 @@ mod tests {
 
         let group = GroupToml {
             group: vec![cnb::GroupElement {
-                id: "hone/mise".to_string(),
+                id: BuildpackId::new("hone/mise").unwrap(),
                 version: "0.1.0".to_string(),
                 api: Some("0.12".to_string()),
             }],
@@ -2741,13 +2719,14 @@ mod tests {
 
                                 // Seed a real prior exported layer directory so error paths prove
                                 // `exported/` is preserved intact when validation fails.
-                                let prior_exported =
-                                    project.exported_bp_dir("hone_bp").join("tool");
+                                let bp_id = EscapedBuildpackId::new("hone_bp").unwrap();
+                                let tool_layer = LayerName::new("tool").unwrap();
+                                let prior_exported = project.exported_bp_dir(&bp_id).join("tool");
                                 fs::create_dir_all(&prior_exported).unwrap();
                                 fs::write(prior_exported.join("prev"), "keep-me").unwrap();
                                 let mut restored = BTreeMap::new();
                                 restored.insert(
-                                    ("hone_bp".to_string(), "tool".to_string()),
+                                    (bp_id.clone(), tool_layer.clone()),
                                     LayerBacking::Local {
                                         path: prior_exported.clone(),
                                     },
@@ -2761,7 +2740,7 @@ mod tests {
                                     known_cache_states: &BTreeMap::new(),
                                 };
                                 let result =
-                                    dp.export_single_layer(&ctx, "hone_bp", "tool", &mut false);
+                                    dp.export_single_layer(&ctx, &bp_id, &tool_layer, &mut false);
                                 let label = format!(
                                     "b={build} c={cache} l={launch} share={share} mode={share_mode} dir={dir_present}"
                                 );
@@ -2822,7 +2801,7 @@ mod tests {
     fn phase_export_rejects_symlinks_for_bp_layer_toml_and_sbom() {
         let group = GroupToml {
             group: vec![cnb::GroupElement {
-                id: "hone/bp".to_string(),
+                id: BuildpackId::new("hone/bp").unwrap(),
                 version: "0.1.0".to_string(),
                 api: Some("0.12".to_string()),
             }],
@@ -3014,7 +2993,7 @@ mod tests {
         let dp = Daypack::new(store, DummyRuntime);
 
         let bp_dir = project.layers_dir.join("hone_bp");
-        let exp_bp = project.exported_bp_dir("hone_bp");
+        let exp_bp = project.exported_bp_dir(&EscapedBuildpackId::new("hone_bp").unwrap());
         fs::create_dir_all(&bp_dir).unwrap();
         fs::create_dir_all(exp_bp.join("tool")).unwrap();
         fs::write(exp_bp.join("tool/old"), "stale").unwrap();
@@ -3043,7 +3022,12 @@ mod tests {
             known_cache_states: &BTreeMap::new(),
         };
         let exported = dp
-            .export_single_layer(&ctx, "hone_bp", "tool", &mut false)
+            .export_single_layer(
+                &ctx,
+                &EscapedBuildpackId::new("hone_bp").unwrap(),
+                &LayerName::new("tool").unwrap(),
+                &mut false,
+            )
             .unwrap();
         assert!(exported.is_none());
         assert!(!exp_bp.join("tool").exists());
@@ -3081,8 +3065,8 @@ mod tests {
                     share_mode: ShareMode::Bind,
                     workspace: canonical_ws.clone(),
                     layers: vec![LaunchLayerMount {
-                        buildpack: "hone_bp".to_string(),
-                        layer: "tool".to_string(),
+                        buildpack: EscapedBuildpackId::new("hone_bp").unwrap(),
+                        layer: LayerName::new("tool").unwrap(),
                         backing: LayerBacking::Local {
                             path: layer_dir.clone(),
                         },
@@ -3148,7 +3132,7 @@ mod tests {
 
         let group = GroupToml {
             group: vec![cnb::GroupElement {
-                id: "hone/bp".to_string(),
+                id: BuildpackId::new("hone/bp").unwrap(),
                 version: "0.1.0".to_string(),
                 api: Some("0.12".to_string()),
             }],
@@ -3164,7 +3148,7 @@ mod tests {
         };
         dp.phase_export(&ctx1, &ws, cnb::DEFAULT_BASE_IMAGE, &group, &mut false)
             .unwrap();
-        let known: BTreeMap<(String, String), CacheIndexEntry> = store
+        let known: BTreeMap<(EscapedBuildpackId, LayerName), CacheIndexEntry> = store
             .load_cache_index(&project)
             .unwrap()
             .entries
@@ -3191,7 +3175,7 @@ mod tests {
     fn phase_export_rejects_degenerate_toml_stems() {
         let group = GroupToml {
             group: vec![cnb::GroupElement {
-                id: "hone/bp".to_string(),
+                id: BuildpackId::new("hone/bp").unwrap(),
                 version: "0.1.0".to_string(),
                 api: Some("0.12".to_string()),
             }],
@@ -3251,7 +3235,7 @@ mod tests {
 
         let group = GroupToml {
             group: vec![cnb::GroupElement {
-                id: "hone/bp".to_string(),
+                id: BuildpackId::new("hone/bp").unwrap(),
                 version: "0.1.0".to_string(),
                 api: Some("0.12".to_string()),
             }],
@@ -3283,11 +3267,11 @@ mod tests {
         assert!(m1.layers.is_empty());
         assert_eq!(r1[0].outcome, LayerOutcome::Built);
         let dig1 = match &r1[0].backing {
-            LayerBacking::Bind { digest, .. } => digest.clone(),
+            LayerBacking::Bind { digest, .. } => *digest,
             other => panic!("expected Bind backing, got {other:?}"),
         };
 
-        let known: BTreeMap<(String, String), CacheIndexEntry> = store
+        let known: BTreeMap<(EscapedBuildpackId, LayerName), CacheIndexEntry> = store
             .load_cache_index(&project)
             .unwrap()
             .entries
@@ -3321,7 +3305,7 @@ mod tests {
         assert_eq!(m2.layers.len(), 1);
         assert_eq!(r2[0].outcome, LayerOutcome::Built);
         let dig2 = match &r2[0].backing {
-            LayerBacking::Bind { digest, .. } => digest.clone(),
+            LayerBacking::Bind { digest, .. } => *digest,
             other => panic!("expected Bind backing, got {other:?}"),
         };
         assert_ne!(
@@ -3343,10 +3327,10 @@ mod tests {
         let dp = Daypack::new(store, DummyRuntime);
 
         let bp_dir = project.layers_dir.join("hone_bp");
-        let exp_bp = project.exported_bp_dir("hone_bp");
+        let exp_bp = project.exported_bp_dir(&EscapedBuildpackId::new("hone_bp").unwrap());
         let group = GroupToml {
             group: vec![cnb::GroupElement {
-                id: "hone/bp".to_string(),
+                id: BuildpackId::new("hone/bp").unwrap(),
                 version: "0.1.0".to_string(),
                 api: Some("0.12".to_string()),
             }],
@@ -3428,6 +3412,58 @@ mod tests {
         assert!(
             !data.join("shared/hone_bp/a").exists(),
             "failing layer `b` must not promote layer `a` into shared/"
+        );
+    }
+
+    #[test]
+    fn prior_manifest_layer_refuses_symlinked_bind_directory() {
+        let root = TestTempDir::new("prior-sym-bind");
+        let data = root.path().join("data");
+        let ws = root.path().join("ws");
+        let target = root.path().join("target");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&target).unwrap();
+
+        let store = Store::new(&data);
+        let project = store.project_paths(&ws).unwrap();
+        store.ensure_project_dirs(&project).unwrap();
+        let dp = Daypack::new(store, DummyRuntime);
+
+        let bp = EscapedBuildpackId::new("hone_bp").unwrap();
+        let layer = LayerName::new("tool").unwrap();
+        let digest = LayerDigest::from_bytes([0xab; 32]);
+        let exported_toml = project.exported_layer_toml_path(&bp, &layer);
+        fsutil::write_toml_atomic(&exported_toml, &make_layer_toml("1.0", None)).unwrap();
+
+        let link_path = root.path().join("symlinked-content");
+        std::os::unix::fs::symlink(&target, &link_path).unwrap();
+
+        let sym_mount = LaunchLayerMount {
+            buildpack: bp.clone(),
+            layer: layer.clone(),
+            backing: LayerBacking::Bind {
+                digest,
+                path: link_path,
+            },
+        };
+        assert!(
+            dp.prior_manifest_layer(&project, &sym_mount, ShareMode::Bind, &BTreeSet::new())
+                .unwrap()
+                .is_none()
+        );
+
+        let real_mount = LaunchLayerMount {
+            buildpack: bp,
+            layer,
+            backing: LayerBacking::Bind {
+                digest,
+                path: target,
+            },
+        };
+        assert!(
+            dp.prior_manifest_layer(&project, &real_mount, ShareMode::Bind, &BTreeSet::new())
+                .unwrap()
+                .is_some()
         );
     }
 }

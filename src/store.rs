@@ -5,16 +5,196 @@ use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::time::SystemTime;
 
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::cnb::{self, LayerToml};
+use crate::cnb::{self, EscapedBuildpackId, LayerName, LayerToml};
 use crate::error::{DaypackError, Result};
 use crate::fsutil;
 use crate::runtime;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Sha256Bytes([u8; 32]);
+
+impl Sha256Bytes {
+    const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
+    const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    fn to_hex(self) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut buf = [0u8; 64];
+        for (i, &byte) in self.0.iter().enumerate() {
+            buf[i * 2] = HEX[(byte >> 4) as usize];
+            buf[i * 2 + 1] = HEX[(byte & 0x0f) as usize];
+        }
+        String::from_utf8(buf.to_vec()).expect("hex digits are valid UTF-8")
+    }
+
+    fn parse_hex(raw: &str, label: &str) -> Result<Self> {
+        let bytes = raw.as_bytes();
+        let invalid = || {
+            DaypackError::InvalidConfig(format!(
+                "invalid {label} `{raw}`: expected 64 lowercase hex characters"
+            ))
+        };
+        if bytes.len() != 64 {
+            return Err(invalid());
+        }
+        let mut out = [0u8; 32];
+        for (i, slot) in out.iter_mut().enumerate() {
+            let hi = decode_lower_hex_nibble(bytes[i * 2]).ok_or_else(invalid)?;
+            let lo = decode_lower_hex_nibble(bytes[i * 2 + 1]).ok_or_else(invalid)?;
+            *slot = (hi << 4) | lo;
+        }
+        Ok(Self(out))
+    }
+}
+
+const fn decode_lower_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    }
+}
+
+macro_rules! impl_sha256_newtype {
+    (
+        $ty:ident,
+        $label:literal,
+        $from_bytes_doc:literal
+    ) => {
+        impl $ty {
+            #[doc = $from_bytes_doc]
+            pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+                Self(Sha256Bytes::from_bytes(bytes))
+            }
+
+            /// Returns the underlying 32-byte SHA-256 digest.
+            pub const fn as_bytes(&self) -> &[u8; 32] {
+                self.0.as_bytes()
+            }
+
+            /// Formats the digest as a 64-character lowercase ASCII hex string.
+            pub fn to_hex(&self) -> String {
+                self.0.to_hex()
+            }
+        }
+
+        impl fmt::Debug for $ty {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, concat!(stringify!($ty), "({:?})"), self.to_hex())
+            }
+        }
+
+        impl fmt::Display for $ty {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.to_hex())
+            }
+        }
+
+        impl From<[u8; 32]> for $ty {
+            fn from(bytes: [u8; 32]) -> Self {
+                Self::from_bytes(bytes)
+            }
+        }
+
+        impl FromStr for $ty {
+            type Err = DaypackError;
+
+            fn from_str(s: &str) -> Result<Self> {
+                Sha256Bytes::parse_hex(s, $label).map(Self)
+            }
+        }
+
+        impl TryFrom<String> for $ty {
+            type Error = DaypackError;
+
+            fn try_from(value: String) -> Result<Self> {
+                Self::from_str(&value)
+            }
+        }
+
+        impl TryFrom<&str> for $ty {
+            type Error = DaypackError;
+
+            fn try_from(value: &str) -> Result<Self> {
+                Self::from_str(value)
+            }
+        }
+
+        impl From<$ty> for String {
+            fn from(value: $ty) -> Self {
+                value.to_hex()
+            }
+        }
+    };
+}
+
+/// Immutable 32-byte SHA-256 layer content digest (`[0-9a-f]{64}` on wire/disk).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct LayerDigest(Sha256Bytes);
+
+impl_sha256_newtype!(
+    LayerDigest,
+    "layer digest",
+    "Constructs a [`LayerDigest`] from raw 32-byte SHA-256 output."
+);
+
+/// 32-byte SHA-256 digest of canonical `<layer>.toml` identity metadata and `types.launch`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct MetadataHash(Sha256Bytes);
+
+impl_sha256_newtype!(
+    MetadataHash,
+    "metadata hash",
+    "Constructs a [`MetadataHash`] from raw 32-byte SHA-256 output."
+);
+
+/// 32-byte SHA-256 digest of deterministic `lstat` tree metadata for warm-export tamper checks.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct LstatTreeHash(Sha256Bytes);
+
+impl_sha256_newtype!(
+    LstatTreeHash,
+    "lstat tree hash",
+    "Constructs an [`LstatTreeHash`] from raw 32-byte SHA-256 output."
+);
+
+/// Validated lookup/storage key identifying an immutable entry under
+/// `shared/<buildpack>/<layer>/<digest>/`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SharedLayerKey {
+    /// Escaped CNB buildpack ID (e.g. `"hone_mise"`).
+    pub buildpack: EscapedBuildpackId,
+    /// Validated CNB layer name (e.g. `"tool-rust"`).
+    pub layer: LayerName,
+    /// Immutable 32-byte content SHA-256 digest.
+    pub digest: LayerDigest,
+}
+
+impl SharedLayerKey {
+    /// Constructs a [`SharedLayerKey`] from validated components.
+    pub fn new(buildpack: EscapedBuildpackId, layer: LayerName, digest: LayerDigest) -> Self {
+        Self {
+            buildpack,
+            layer,
+            digest,
+        }
+    }
+}
 
 /// Sharing strategy for opt-in `[metadata] daypack_share = true` layers.
 ///
@@ -52,15 +232,15 @@ pub enum LayerBacking {
     },
     /// Shared immutable directory under `shared/<bp>/<layer>/<sha>/content/`.
     Bind {
-        /// Content SHA-256 hex digest.
-        digest: String,
+        /// Content SHA-256 digest.
+        digest: LayerDigest,
         /// Absolute host directory path to `content/`.
         path: PathBuf,
     },
     /// Shared 1-layer OCI image in Podman local storage.
     Image {
-        /// Content SHA-256 hex digest.
-        digest: String,
+        /// Content SHA-256 digest.
+        digest: LayerDigest,
         /// Local OCI image reference (e.g. `localhost/cnb-layer/<sha256>`).
         reference: String,
     },
@@ -70,11 +250,26 @@ pub enum LayerBacking {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaunchLayerMount {
     /// Escaped CNB buildpack ID (e.g. `"hone_toy-jq"`).
-    pub buildpack: String,
+    pub buildpack: EscapedBuildpackId,
     /// Layer name (e.g. `"jq"`).
-    pub layer: String,
+    pub layer: LayerName,
     /// Backing storage mounted read-only at `/layers/<buildpack>/<layer>`.
     pub backing: LayerBacking,
+}
+
+impl LaunchLayerMount {
+    /// Returns the [`SharedLayerKey`] if this mount is backed by a shared `Bind` or `Image` entry.
+    pub fn shared_key(&self) -> Option<SharedLayerKey> {
+        let digest = match &self.backing {
+            LayerBacking::Local { .. } => return None,
+            LayerBacking::Bind { digest, .. } | LayerBacking::Image { digest, .. } => *digest,
+        };
+        Some(SharedLayerKey::new(
+            self.buildpack.clone(),
+            self.layer.clone(),
+            digest,
+        ))
+    }
 }
 
 /// Resolved output of `daypack build` stored at `projects/<hash>/manifest.toml`.
@@ -111,27 +306,30 @@ pub struct CacheIndex {
 #[serde(deny_unknown_fields)]
 pub struct CacheIndexEntry {
     /// Escaped CNB buildpack ID (e.g. `"hone_mise"`).
-    pub buildpack: String,
+    pub buildpack: EscapedBuildpackId,
     /// Layer name (e.g. `"tool-rust"`).
-    pub layer: String,
-    /// Immutable content SHA-256 hex digest under `shared/<buildpack>/<layer>/<digest>/`.
-    pub digest: String,
-    /// SHA-256 hex digest of canonical `<layer>.toml` identity metadata and `types.launch`
+    pub layer: LayerName,
+    /// Immutable content SHA-256 digest under `shared/<buildpack>/<layer>/<digest>/`.
+    pub digest: LayerDigest,
+    /// SHA-256 digest of canonical `<layer>.toml` identity metadata and `types.launch`
     /// (strips `build`/`cache` and non-binding `daypack_*` keys; preserves `daypack_provides`).
-    pub metadata_hash: String,
-    /// SHA-256 hex digest of deterministic `lstat` tree metadata over `layers/<buildpack>/<layer>/`.
-    pub lstat_tree_hash: String,
+    pub metadata_hash: MetadataHash,
+    /// SHA-256 digest of deterministic `lstat` tree metadata over `layers/<buildpack>/<layer>/`.
+    pub lstat_tree_hash: LstatTreeHash,
+}
+
+impl CacheIndexEntry {
+    /// Returns the [`SharedLayerKey`] referenced by this cache-index entry.
+    pub fn key(&self) -> SharedLayerKey {
+        SharedLayerKey::new(self.buildpack.clone(), self.layer.clone(), self.digest)
+    }
 }
 
 /// A discovered shared layer under `shared/<escaped-bp>/<layer>/<sha>/`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SharedLayer {
-    /// Escaped buildpack ID.
-    pub buildpack: String,
-    /// Layer name.
-    pub layer: String,
-    /// Content SHA-256 hex digest.
-    pub digest: String,
+    /// Validated shared-store key (`shared/<buildpack>/<layer>/<digest>/`).
+    pub key: SharedLayerKey,
     /// Verbatim CNB `layer.toml` stored alongside the artifact.
     pub layer_toml: LayerToml,
     /// Backing artifact matching the requested [`ShareMode`].
@@ -147,35 +345,37 @@ impl SharedLayer {
     }
 }
 
-/// Resolved host filesystem paths for a single project under `data_dir/projects/<hash>/`.
+/// Resolved host filesystem paths for a single project under `data_dir/projects/<16-hex>/`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectPaths {
-    /// Deterministic hash string for the canonical workspace path.
-    pub hash: String,
-    /// Root state directory (`projects/<hash>/`).
+    /// Root state directory (`projects/<16-hex>/`).
     pub root: PathBuf,
-    /// Build-time `/layers` directory (`projects/<hash>/layers/`).
+    /// Build-time `/layers` directory (`projects/<16-hex>/layers/`).
     pub layers_dir: PathBuf,
-    /// Project-local exported `build=false,cache=false,launch=true` layers and metadata (`projects/<hash>/exported/`).
+    /// Project-local exported `build=false,cache=false,launch=true` layers and metadata (`projects/<16-hex>/exported/`).
     pub exported_dir: PathBuf,
-    /// Isolated per-project `$HOME` (`projects/<hash>/home/`).
+    /// Isolated per-project `$HOME` (`projects/<16-hex>/home/`).
     pub home_dir: PathBuf,
-    /// Resolved build manifest path (`projects/<hash>/manifest.toml`).
+    /// Resolved build manifest path (`projects/<16-hex>/manifest.toml`).
     pub manifest_path: PathBuf,
-    /// Disposable host-only cache fingerprint index (`projects/<hash>/cache-index.toml`).
+    /// Disposable host-only cache fingerprint index (`projects/<16-hex>/cache-index.toml`).
     pub cache_index_path: PathBuf,
 }
 
 impl ProjectPaths {
     /// Path to the per-project `<layer>.toml` persisted alongside exported/reused launch layers.
-    pub fn exported_layer_toml_path(&self, escaped_bp: &str, layer: &str) -> PathBuf {
+    pub fn exported_layer_toml_path(
+        &self,
+        escaped_bp: &EscapedBuildpackId,
+        layer: &LayerName,
+    ) -> PathBuf {
         self.exported_dir
             .join(escaped_bp)
             .join(format!("{layer}.toml"))
     }
 
     /// Directory holding per-project exported `<layer>.toml` and `<layer>.sbom.*` files for `escaped_bp`.
-    pub fn exported_bp_dir(&self, escaped_bp: &str) -> PathBuf {
+    pub fn exported_bp_dir(&self, escaped_bp: &EscapedBuildpackId) -> PathBuf {
         self.exported_dir.join(escaped_bp)
     }
 
@@ -240,10 +440,8 @@ impl Store {
     pub fn project_paths(&self, workspace: &Path) -> Result<ProjectPaths> {
         let canonical = fs::canonicalize(workspace).map_err(fsutil::io_err(workspace))?;
         let digest = sha256_hex(canonical.to_string_lossy().as_bytes());
-        let hash = digest[..16].to_string();
-        let root = self.data_dir.join("projects").join(&hash);
+        let root = self.data_dir.join("projects").join(&digest[..16]);
         Ok(ProjectPaths {
-            hash,
             layers_dir: root.join("layers"),
             exported_dir: root.join("exported"),
             home_dir: root.join("home"),
@@ -327,14 +525,11 @@ impl Store {
     /// in `projects/<hash>/layers/` for subsequent warm builds.
     pub fn store_shared_bind_cow(
         &self,
-        escaped_bp: &str,
-        layer: &str,
-        digest: &str,
+        key: &SharedLayerKey,
         src_layer_dir: &Path,
         layer_toml: &LayerToml,
     ) -> Result<(LayerBacking, CloneOutcome)> {
-        validate_shared_coords(escaped_bp, layer, digest)?;
-        let entry_dir = self.shared_entry_dir(escaped_bp, layer, digest);
+        let entry_dir = self.shared_entry_dir(key);
         let content_dir = entry_dir.join("content");
         let layer_toml_path = entry_dir.join("layer.toml");
 
@@ -349,7 +544,7 @@ impl Store {
 
         Ok((
             LayerBacking::Bind {
-                digest: digest.to_string(),
+                digest: key.digest,
                 path: content_dir,
             },
             outcome,
@@ -367,16 +562,16 @@ impl Store {
         &self,
         content_dir: &Path,
         bp_dir: &Path,
-        layer: &str,
+        layer: &LayerName,
         layer_toml: &LayerToml,
         sbom_src: Option<&Path>,
     ) -> Result<CloneOutcome> {
-        fsutil::validate_layer_name(layer)?;
         fsutil::ensure_real_dir_or_missing(bp_dir)?;
         fs::create_dir_all(bp_dir).map_err(fsutil::io_err(bp_dir))?;
         let dst = bp_dir.join(layer);
         let toml_path = bp_dir.join(format!("{layer}.toml"));
-        let mut stage = StageDirGuard::new(fsutil::unique_sibling_stage_dir(bp_dir, layer));
+        let mut stage =
+            StageDirGuard::new(fsutil::unique_sibling_stage_dir(bp_dir, layer.as_str()));
 
         // Pre-stage everything before touching any existing local v1 layer on disk.
         let outcome = fsutil::clone_dir_cow(content_dir, stage.path())?;
@@ -405,7 +600,8 @@ impl Store {
             Vec::new()
         };
 
-        let backup = swap_dir_with_backup(bp_dir, layer, &mut stage, &dst, dst_meta.as_ref())?;
+        let backup =
+            swap_dir_with_backup(bp_dir, layer.as_str(), &mut stage, &dst, dst_meta.as_ref())?;
 
         let finalize = (|| -> Result<()> {
             fsutil::remove_layer_sboms(bp_dir, layer)?;
@@ -437,18 +633,18 @@ impl Store {
         Ok(outcome)
     }
 
-    /// Computes a deterministic SHA-256 hex digest over all files, relative paths, symlinks, and file permissions in `dir`.
-    pub fn hash_directory(dir: &Path) -> Result<String> {
+    /// Computes a deterministic 32-byte SHA-256 digest over all files, relative paths, symlinks, and file permissions in `dir`.
+    pub fn hash_directory(dir: &Path) -> Result<LayerDigest> {
         let mut hasher = Sha256::new();
         hash_dir_tree(dir, &mut hasher)?;
-        Ok(fsutil::hex_encode(&hasher.finalize()))
+        Ok(LayerDigest::from_bytes(hasher.finalize().into()))
     }
 
-    /// Computes a deterministic SHA-256 hex digest covering `dir` contents, `layer_toml`
+    /// Computes a deterministic 32-byte SHA-256 digest covering `dir` contents, `layer_toml`
     /// metadata (minus `[types]`), and a domain-separation tag when `cache = true`
     /// (`b"C\x01L\x01"` for `launch = true`, `b"C\x01L\x00"` for `launch = false`), preventing
     /// collisions when identical layer bytes carry distinct metadata, cache, or launch semantics.
-    pub fn hash_layer(dir: &Path, layer_toml: &LayerToml) -> Result<String> {
+    pub fn hash_layer(dir: &Path, layer_toml: &LayerToml) -> Result<LayerDigest> {
         let mut hasher = Sha256::new();
         hash_dir_tree(dir, &mut hasher)?;
         let meta_rendered =
@@ -468,150 +664,103 @@ impl Store {
                 hasher.update(b"C\x01L\x00");
             }
         }
-        Ok(fsutil::hex_encode(&hasher.finalize()))
+        Ok(LayerDigest::from_bytes(hasher.finalize().into()))
     }
 
-    /// Scans `shared/<escaped-bp>/*/*/layer.toml` for entries that have a valid artifact for `share_mode`,
-    /// ordered most recently written first (tie-broken by digest descending).
+    /// Scans `shared/<escaped-bp>/` for entries matching `share_mode`, ordered most recently
+    /// written first (tie-broken by `digest` descending). Follows a symlinked `shared/` root,
+    /// ignores regular files and expected `NotFound` artifacts, and emits a `stderr` warning
+    /// while skipping symlinked, non-UTF-8, unreadable, non-conforming directories, and
+    /// corrupt/unreadable entry payloads under `shared/`.
     pub fn list_shared_layers(
         &self,
-        escaped_bp: &str,
+        escaped_bp: &EscapedBuildpackId,
         share_mode: ShareMode,
     ) -> Result<Vec<SharedLayer>> {
-        if share_mode == ShareMode::Off {
-            return Ok(Vec::new());
-        }
-
-        let bp_shared = self.data_dir.join("shared").join(escaped_bp);
-        if !bp_shared.is_dir() {
-            return Ok(Vec::new());
-        }
-
-        let mut ranked: Vec<(SystemTime, SharedLayer)> = Vec::new();
-        for layer_entry in fsutil::sorted_dir_entries_if_exists(&bp_shared)? {
-            if !layer_entry.path().is_dir() {
-                continue;
-            }
-            let layer_name = layer_entry.file_name().to_string_lossy().to_string();
-            for digest_entry in fsutil::sorted_dir_entries_if_exists(&layer_entry.path())? {
-                if !digest_entry.path().is_dir() {
-                    continue;
-                }
-                let digest = digest_entry.file_name().to_string_lossy().to_string();
-                let entry_dir = digest_entry.path();
-                let layer_toml_path = entry_dir.join("layer.toml");
-                if !layer_toml_path.is_file() {
-                    continue;
-                }
-
-                let layer_toml: LayerToml = fsutil::read_toml(&layer_toml_path)?;
-                let flags = layer_toml.flags();
-                let content_dir = entry_dir.join("content");
-                let has_content = content_dir.is_dir();
-
-                let backing = match share_mode {
-                    ShareMode::Off => unreachable!(),
-                    ShareMode::Bind => {
-                        if !has_content {
-                            continue;
-                        }
-                        LayerBacking::Bind {
-                            digest: digest.clone(),
-                            path: content_dir.clone(),
-                        }
-                    }
-                    ShareMode::Image => {
-                        if flags.launch {
-                            if flags.cache && !has_content {
-                                continue;
-                            }
-                            let ref_path = entry_dir.join("image.ref");
-                            if !ref_path.is_file() {
-                                continue;
-                            }
-                            let reference = fs::read_to_string(&ref_path)
-                                .map_err(fsutil::io_err(&ref_path))?
-                                .trim()
-                                .to_string();
-                            if reference.is_empty() {
-                                continue;
-                            }
-                            LayerBacking::Image {
-                                digest: digest.clone(),
-                                reference,
-                            }
-                        } else if flags.cache {
-                            if !has_content {
-                                continue;
-                            }
-                            LayerBacking::Bind {
-                                digest: digest.clone(),
-                                path: content_dir.clone(),
-                            }
-                        } else {
-                            continue;
-                        }
-                    }
-                };
-
-                let content_path = has_content.then_some(content_dir);
-                let mtime = fs::metadata(&layer_toml_path)
-                    .and_then(|m| m.modified())
-                    .map_err(fsutil::io_err(&layer_toml_path))?;
-
-                ranked.push((
-                    mtime,
-                    SharedLayer {
-                        buildpack: escaped_bp.to_string(),
-                        layer: layer_name.clone(),
-                        digest,
-                        layer_toml,
-                        backing,
-                        content_path,
-                    },
-                ));
-            }
-        }
-
-        // Most recently written first, breaking ties deterministically by digest descending.
-        ranked.sort_by(|(t1, c1), (t2, c2)| t2.cmp(t1).then_with(|| c2.digest.cmp(&c1.digest)));
-        Ok(ranked.into_iter().map(|(_, c)| c).collect())
+        let (layers, warnings) = self.scan_shared_layers(escaped_bp, share_mode);
+        emit_shared_warnings(&warnings);
+        Ok(layers)
     }
 
-    /// Scans all buildpacks under `shared/` for entries matching `share_mode`,
-    /// preserving per-buildpack recency ordering.
+    /// Scans all buildpacks under `shared/` for entries matching `share_mode`, preserving
+    /// per-buildpack recency ordering. Follows a symlinked `shared/` root, ignores regular
+    /// files and expected `NotFound` artifacts, and emits a `stderr` warning while skipping
+    /// symlinked, non-UTF-8, unreadable, non-conforming directories, and corrupt/unreadable
+    /// entry payloads under `shared/`.
     pub fn list_all_shared_layers(&self, share_mode: ShareMode) -> Result<Vec<SharedLayer>> {
+        let (layers, warnings) = self.scan_all_shared_layers(share_mode)?;
+        emit_shared_warnings(&warnings);
+        Ok(layers)
+    }
+
+    fn scan_shared_layers(
+        &self,
+        escaped_bp: &EscapedBuildpackId,
+        share_mode: ShareMode,
+    ) -> (Vec<SharedLayer>, Vec<SharedScanWarning>) {
         if share_mode == ShareMode::Off {
-            return Ok(Vec::new());
+            return (Vec::new(), Vec::new());
         }
-
-        let shared_root = self.data_dir.join("shared");
-        if !shared_root.is_dir() {
-            return Ok(Vec::new());
-        }
-
-        let mut all = Vec::new();
-        for bp_entry in fsutil::sorted_dir_entries_if_exists(&shared_root)? {
-            if !bp_entry.path().is_dir() {
-                continue;
+        let mut warnings = Vec::new();
+        let bp_dir = self.data_dir.join("shared").join(escaped_bp);
+        match probe_real_dir_no_follow(&bp_dir) {
+            RealEntryProbe::Present => {}
+            RealEntryProbe::NotFound | RealEntryProbe::NotDir => {
+                return (Vec::new(), warnings);
             }
-            let escaped_bp = bp_entry.file_name().to_string_lossy().to_string();
-            all.extend(self.list_shared_layers(&escaped_bp, share_mode)?);
+            RealEntryProbe::Invalid(reason) => {
+                warnings.push((bp_dir, reason));
+                return (Vec::new(), warnings);
+            }
         }
-        Ok(all)
+        let mut collected = Vec::new();
+        collect_shared_layers_for_bp(
+            &bp_dir,
+            escaped_bp,
+            share_mode,
+            &mut collected,
+            &mut warnings,
+        );
+        (sort_and_strip_mtimes(collected), warnings)
+    }
+
+    fn scan_all_shared_layers(
+        &self,
+        share_mode: ShareMode,
+    ) -> Result<(Vec<SharedLayer>, Vec<SharedScanWarning>)> {
+        if share_mode == ShareMode::Off {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let shared_root = self.data_dir.join("shared");
+        let mut collected = Vec::new();
+        let mut warnings = Vec::new();
+        // `sorted_dir_entries_if_exists` follows a user-symlinked `shared/` root; no-follow
+        // rejection applies only to entries under it.
+        for bp_entry in fsutil::sorted_dir_entries_if_exists(&shared_root)? {
+            let Some(escaped_bp) =
+                read_shared_subdir(&bp_entry, EscapedBuildpackId::from_str, &mut warnings)
+            else {
+                continue;
+            };
+            collect_shared_layers_for_bp(
+                &bp_entry.path(),
+                &escaped_bp,
+                share_mode,
+                &mut collected,
+                &mut warnings,
+            );
+        }
+        Ok((sort_and_strip_mtimes(collected), warnings))
     }
 
     /// Promotes `src_layer_dir` into `shared/<escaped-bp>/<layer>/<digest>/content/` (write-once/immutable) and writes `layer.toml`.
     pub fn store_shared_bind(
         &self,
-        escaped_bp: &str,
-        layer: &str,
-        digest: &str,
+        key: &SharedLayerKey,
         src_layer_dir: &Path,
         layer_toml: &LayerToml,
     ) -> Result<LayerBacking> {
-        validate_shared_coords(escaped_bp, layer, digest)?;
-        let entry_dir = self.shared_entry_dir(escaped_bp, layer, digest);
+        let entry_dir = self.shared_entry_dir(key);
         let content_dir = entry_dir.join("content");
         let layer_toml_path = entry_dir.join("layer.toml");
 
@@ -628,7 +777,7 @@ impl Store {
         }
 
         Ok(LayerBacking::Bind {
-            digest: digest.to_string(),
+            digest: key.digest,
             path: content_dir,
         })
     }
@@ -636,14 +785,11 @@ impl Store {
     /// Records `image.ref` and `layer.toml` under `shared/<escaped-bp>/<layer>/<digest>/` after image creation.
     pub fn record_shared_image(
         &self,
-        escaped_bp: &str,
-        layer: &str,
-        digest: &str,
+        key: &SharedLayerKey,
         image_ref: &str,
         layer_toml: &LayerToml,
     ) -> Result<LayerBacking> {
-        validate_shared_coords(escaped_bp, layer, digest)?;
-        let entry_dir = self.shared_entry_dir(escaped_bp, layer, digest);
+        let entry_dir = self.shared_entry_dir(key);
         fs::create_dir_all(&entry_dir).map_err(fsutil::io_err(&entry_dir))?;
 
         let ref_path = entry_dir.join("image.ref");
@@ -657,7 +803,7 @@ impl Store {
         }
 
         Ok(LayerBacking::Image {
-            digest: digest.to_string(),
+            digest: key.digest,
             reference: image_ref.to_string(),
         })
     }
@@ -667,16 +813,15 @@ impl Store {
     pub fn store_local_exported(
         &self,
         project: &ProjectPaths,
-        escaped_bp: &str,
-        layer: &str,
+        escaped_bp: &EscapedBuildpackId,
+        layer: &LayerName,
         src_layer_dir: &Path,
     ) -> Result<LayerBacking> {
-        fsutil::validate_single_component("buildpack id", escaped_bp)?;
-        fsutil::validate_layer_name(layer)?;
         let bp_dir = project.exported_bp_dir(escaped_bp);
         fs::create_dir_all(&bp_dir).map_err(fsutil::io_err(&bp_dir))?;
         let dst = bp_dir.join(layer);
-        let mut stage = StageDirGuard::new(fsutil::unique_sibling_stage_dir(&bp_dir, layer));
+        let mut stage =
+            StageDirGuard::new(fsutil::unique_sibling_stage_dir(&bp_dir, layer.as_str()));
         fsutil::move_dir_staged(src_layer_dir, stage.path())?;
 
         let dst_meta = match fs::symlink_metadata(&dst) {
@@ -684,7 +829,8 @@ impl Store {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
             Err(err) => return Err(fsutil::io_err(&dst)(err)),
         };
-        let backup = swap_dir_with_backup(&bp_dir, layer, &mut stage, &dst, dst_meta.as_ref())?;
+        let backup =
+            swap_dir_with_backup(&bp_dir, layer.as_str(), &mut stage, &dst, dst_meta.as_ref())?;
 
         if let Some(old) = backup {
             fsutil::remove_dir_all_writable(&old)?;
@@ -718,67 +864,52 @@ impl Store {
 
     pub(crate) fn resolve_shared_backing(
         &self,
-        escaped_bp: &str,
-        layer: &str,
-        digest: &str,
+        key: &SharedLayerKey,
         share_mode: ShareMode,
         launch: bool,
         existing_images: &BTreeSet<String>,
     ) -> Option<LayerBacking> {
-        let entry_dir = self.shared_entry_dir(escaped_bp, layer, digest);
+        let entry_dir = self.shared_entry_dir(key);
         let content_dir = entry_dir.join("content");
-        if !content_dir.is_dir() {
+        if !matches!(
+            probe_real_dir_no_follow(&content_dir),
+            RealEntryProbe::Present
+        ) {
             return None;
         }
         if share_mode == ShareMode::Image && launch {
             let ref_path = entry_dir.join("image.ref");
-            let reference = fs::read_to_string(&ref_path).ok()?.trim().to_string();
-            if reference.is_empty()
-                || !existing_images.contains(runtime::normalize_image_ref(&reference))
-            {
+            let reference = read_image_ref_no_follow(&ref_path).ok().flatten()?;
+            if !existing_images.contains(runtime::normalize_image_ref(&reference)) {
                 return None;
             }
             Some(LayerBacking::Image {
-                digest: digest.to_string(),
+                digest: key.digest,
                 reference,
             })
         } else {
             Some(LayerBacking::Bind {
-                digest: digest.to_string(),
+                digest: key.digest,
                 path: content_dir,
             })
         }
     }
 
-    pub(crate) fn shared_layer_toml_path(
-        &self,
-        escaped_bp: &str,
-        layer: &str,
-        digest: &str,
-    ) -> PathBuf {
-        self.shared_entry_dir(escaped_bp, layer, digest)
-            .join("layer.toml")
+    pub(crate) fn shared_layer_toml_path(&self, key: &SharedLayerKey) -> PathBuf {
+        self.shared_entry_dir(key).join("layer.toml")
     }
 
-    pub(crate) fn shared_sboms_dir(&self, escaped_bp: &str, layer: &str, digest: &str) -> PathBuf {
-        self.shared_entry_dir(escaped_bp, layer, digest)
-            .join("sboms")
+    pub(crate) fn shared_sboms_dir(&self, key: &SharedLayerKey) -> PathBuf {
+        self.shared_entry_dir(key).join("sboms")
     }
 
-    fn shared_entry_dir(&self, escaped_bp: &str, layer: &str, digest: &str) -> PathBuf {
+    fn shared_entry_dir(&self, key: &SharedLayerKey) -> PathBuf {
         self.data_dir
             .join("shared")
-            .join(escaped_bp)
-            .join(layer)
-            .join(digest)
+            .join(&key.buildpack)
+            .join(&key.layer)
+            .join(key.digest.to_hex())
     }
-}
-
-fn validate_shared_coords(escaped_bp: &str, layer: &str, digest: &str) -> Result<()> {
-    fsutil::validate_single_component("buildpack id", escaped_bp)?;
-    fsutil::validate_layer_name(layer)?;
-    fsutil::validate_single_component("digest", digest)?;
-    Ok(())
 }
 
 struct StageDirGuard {
@@ -928,9 +1059,9 @@ fn hash_dir_recursive(root: &Path, rel: &Path, hasher: &mut Sha256) -> Result<()
     Ok(())
 }
 
-/// Computes a SHA-256 hex digest over canonical `<layer>.toml` identity metadata and `types.launch`
+/// Computes a 32-byte SHA-256 digest over canonical `<layer>.toml` identity metadata and `types.launch`
 /// (strips `build`/`cache` and non-binding `daypack_*` keys; preserves non-empty `daypack_provides`).
-pub(crate) fn hash_layer_metadata(layer_toml: &LayerToml) -> Result<String> {
+pub(crate) fn hash_layer_metadata(layer_toml: &LayerToml) -> Result<MetadataHash> {
     let mut metadata = layer_toml.identity_metadata();
     if let Some(provides) = cnb::layer_provides(&layer_toml.metadata) {
         metadata.insert(
@@ -950,13 +1081,255 @@ pub(crate) fn hash_layer_metadata(layer_toml: &LayerToml) -> Result<String> {
     hasher.update(rendered.as_bytes());
     hasher.update(b"L");
     hasher.update([u8::from(layer_toml.flags().launch)]);
-    Ok(fsutil::hex_encode(&hasher.finalize()))
+    Ok(MetadataHash::from_bytes(hasher.finalize().into()))
+}
+
+type SharedScanWarning = (PathBuf, String);
+
+enum RealEntryProbe {
+    Present,
+    NotFound,
+    NotDir,
+    Invalid(String),
+}
+
+pub(crate) fn is_real_dir_no_follow(path: &Path) -> bool {
+    matches!(probe_real_dir_no_follow(path), RealEntryProbe::Present)
+}
+
+fn probe_real_dir_no_follow(path: &Path) -> RealEntryProbe {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            RealEntryProbe::Invalid("symlinked directory is not allowed".to_string())
+        }
+        Ok(meta) if !meta.file_type().is_dir() => RealEntryProbe::NotDir,
+        Ok(_) => RealEntryProbe::Present,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => RealEntryProbe::NotFound,
+        Err(err) => RealEntryProbe::Invalid(err.to_string()),
+    }
+}
+
+fn read_image_ref_no_follow(ref_path: &Path) -> std::result::Result<Option<String>, String> {
+    let meta = match fs::symlink_metadata(ref_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.to_string()),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err("expected regular file".to_string());
+    }
+    let raw = fs::read_to_string(ref_path).map_err(|err| err.to_string())?;
+    let trimmed = raw.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("empty image.ref".to_string());
+    }
+    Ok(Some(trimmed))
+}
+
+fn emit_shared_warnings(warnings: &[SharedScanWarning]) {
+    for (path, reason) in warnings {
+        eprintln!(
+            "daypack: warning: ignoring invalid shared store entry {}: {reason}",
+            path.display()
+        );
+    }
+}
+
+fn read_shared_subdir<T>(
+    entry: &fs::DirEntry,
+    parse: impl FnOnce(&str) -> Result<T>,
+    warnings: &mut Vec<SharedScanWarning>,
+) -> Option<T> {
+    let path = entry.path();
+    match probe_real_dir_no_follow(&path) {
+        RealEntryProbe::Present => {}
+        RealEntryProbe::NotFound | RealEntryProbe::NotDir => return None,
+        RealEntryProbe::Invalid(reason) => {
+            warnings.push((path, reason));
+            return None;
+        }
+    }
+    let file_name = entry.file_name();
+    let Some(name) = file_name.to_str() else {
+        warnings.push((path, "non-UTF-8 directory name".to_string()));
+        return None;
+    };
+    match parse(name) {
+        Ok(value) => Some(value),
+        Err(err) => {
+            warnings.push((path, err.to_string()));
+            None
+        }
+    }
+}
+
+fn collect_shared_layers_for_bp(
+    bp_dir: &Path,
+    escaped_bp: &EscapedBuildpackId,
+    share_mode: ShareMode,
+    out: &mut Vec<(SystemTime, SharedLayer)>,
+    warnings: &mut Vec<SharedScanWarning>,
+) {
+    let layer_entries = match fsutil::sorted_dir_entries_if_exists(bp_dir) {
+        Ok(entries) => entries,
+        Err(err) => {
+            warnings.push((bp_dir.to_path_buf(), err.to_string()));
+            return;
+        }
+    };
+    for layer_entry in layer_entries {
+        let Some(layer_name) = read_shared_subdir(&layer_entry, LayerName::from_str, warnings)
+        else {
+            continue;
+        };
+        let layer_path = layer_entry.path();
+        let digest_entries = match fsutil::sorted_dir_entries_if_exists(&layer_path) {
+            Ok(entries) => entries,
+            Err(err) => {
+                warnings.push((layer_path, err.to_string()));
+                continue;
+            }
+        };
+        for digest_entry in digest_entries {
+            let Some(digest) = read_shared_subdir(&digest_entry, LayerDigest::from_str, warnings)
+            else {
+                continue;
+            };
+            let digest_dir = digest_entry.path();
+            let Some((mtime, layer)) = load_shared_layer_entry(
+                &digest_dir,
+                escaped_bp,
+                &layer_name,
+                digest,
+                share_mode,
+                warnings,
+            ) else {
+                continue;
+            };
+            out.push((mtime, layer));
+        }
+    }
+}
+
+fn load_shared_layer_entry(
+    digest_dir: &Path,
+    escaped_bp: &EscapedBuildpackId,
+    layer_name: &LayerName,
+    digest: LayerDigest,
+    share_mode: ShareMode,
+    warnings: &mut Vec<SharedScanWarning>,
+) -> Option<(SystemTime, SharedLayer)> {
+    let layer_toml_path = digest_dir.join("layer.toml");
+    let toml_meta = match fs::symlink_metadata(&layer_toml_path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(err) => {
+            warnings.push((layer_toml_path, err.to_string()));
+            return None;
+        }
+    };
+    if toml_meta.file_type().is_symlink() || !toml_meta.file_type().is_file() {
+        warnings.push((layer_toml_path, "expected regular file".to_string()));
+        return None;
+    }
+    let layer_toml: LayerToml = match fsutil::read_toml_no_follow(&layer_toml_path) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            warnings.push((layer_toml_path, err.to_string()));
+            return None;
+        }
+    };
+    let mtime = match toml_meta.modified() {
+        Ok(mtime) => mtime,
+        Err(err) => {
+            warnings.push((layer_toml_path, err.to_string()));
+            return None;
+        }
+    };
+
+    let content_dir = digest_dir.join("content");
+    let content_path = match probe_real_dir_no_follow(&content_dir) {
+        RealEntryProbe::Present => Some(content_dir),
+        RealEntryProbe::NotFound => None,
+        RealEntryProbe::NotDir => {
+            warnings.push((content_dir, "expected directory".to_string()));
+            return None;
+        }
+        RealEntryProbe::Invalid(reason) => {
+            warnings.push((content_dir, reason));
+            return None;
+        }
+    };
+
+    let (backing, content_path) = match share_mode {
+        ShareMode::Off => return None,
+        ShareMode::Bind => {
+            let path = content_path?;
+            (
+                LayerBacking::Bind {
+                    digest,
+                    path: path.clone(),
+                },
+                Some(path),
+            )
+        }
+        ShareMode::Image => {
+            let flags = layer_toml.flags();
+            if flags.launch {
+                if flags.cache && content_path.is_none() {
+                    return None;
+                }
+                let ref_path = digest_dir.join("image.ref");
+                let reference = match read_image_ref_no_follow(&ref_path) {
+                    Ok(Some(reference)) => reference,
+                    Ok(None) => return None,
+                    Err(reason) => {
+                        warnings.push((ref_path, reason));
+                        return None;
+                    }
+                };
+                (LayerBacking::Image { digest, reference }, content_path)
+            } else if flags.cache {
+                let path = content_path?;
+                (
+                    LayerBacking::Bind {
+                        digest,
+                        path: path.clone(),
+                    },
+                    Some(path),
+                )
+            } else {
+                return None;
+            }
+        }
+    };
+
+    Some((
+        mtime,
+        SharedLayer {
+            key: SharedLayerKey::new(escaped_bp.clone(), layer_name.clone(), digest),
+            layer_toml,
+            backing,
+            content_path,
+        },
+    ))
+}
+
+fn sort_and_strip_mtimes(mut entries: Vec<(SystemTime, SharedLayer)>) -> Vec<SharedLayer> {
+    entries.sort_by(|(a_mtime, a), (b_mtime, b)| {
+        b_mtime
+            .cmp(a_mtime)
+            .then_with(|| b.key.digest.cmp(&a.key.digest))
+            .then_with(|| a.key.buildpack.cmp(&b.key.buildpack))
+            .then_with(|| a.key.layer.cmp(&b.key.layer))
+    });
+    entries.into_iter().map(|(_, layer)| layer).collect()
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    fsutil::hex_encode(&hasher.finalize())
+    Sha256Bytes::from_bytes(hasher.finalize().into()).to_hex()
 }
 
 #[cfg(test)]
@@ -1002,7 +1375,7 @@ mod tests {
         let h1 = Store::hash_directory(d1.path()).unwrap();
         let h2 = Store::hash_directory(d2.path()).unwrap();
         assert_eq!(h1, h2);
-        assert_eq!(h1.len(), 64);
+        assert_eq!(h1.to_hex().len(), 64);
 
         // Flip executable bit -> digest must change.
         fs::set_permissions(d2.path().join("bin/jq"), fs::Permissions::from_mode(0o755)).unwrap();
@@ -1043,23 +1416,29 @@ mod tests {
         fs::write(src2.path().join("tool"), "should-not-overwrite").unwrap();
 
         let store = Store::new(data.path());
-        let digest = "abcd1234";
+        let bp = EscapedBuildpackId::new("hone_toy-jq").unwrap();
+        let layer = LayerName::new("jq").unwrap();
+        let digest = LayerDigest::from_bytes([0xab; 32]);
+        let key = SharedLayerKey::new(bp.clone(), layer, digest);
         let layer_toml = LayerToml::default();
 
         let b1 = store
-            .store_shared_bind("hone_toy-jq", "jq", digest, src1.path(), &layer_toml)
+            .store_shared_bind(&key, src1.path(), &layer_toml)
             .unwrap();
         assert!(!src1.path().exists(), "source dir moved into shared/");
 
         // Second call with same digest must NOT overwrite existing content/.
         let b2 = store
-            .store_shared_bind("hone_toy-jq", "jq", digest, src2.path(), &layer_toml)
+            .store_shared_bind(&key, src2.path(), &layer_toml)
             .unwrap();
         assert_eq!(b1, b2);
         assert!(!src2.path().exists(), "duplicate source dir removed");
 
         // No leftover staging directories under the shared entry.
-        let entry_dir = data.path().join("shared/hone_toy-jq/jq").join(digest);
+        let entry_dir = data
+            .path()
+            .join("shared/hone_toy-jq/jq")
+            .join(digest.to_hex());
         let entry_names: Vec<String> = fsutil::sorted_dir_entries_if_exists(&entry_dir)
             .unwrap()
             .into_iter()
@@ -1067,11 +1446,9 @@ mod tests {
             .collect();
         assert_eq!(entry_names, vec!["content", "layer.toml"]);
 
-        let candidates = store
-            .list_shared_layers("hone_toy-jq", ShareMode::Bind)
-            .unwrap();
+        let candidates = store.list_shared_layers(&bp, ShareMode::Bind).unwrap();
         assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].digest, digest);
+        assert_eq!(candidates[0].key.digest, digest);
         if let LayerBacking::Bind { path, .. } = &candidates[0].backing {
             assert_eq!(fs::read_to_string(path.join("tool")).unwrap(), "original");
         } else {
@@ -1081,7 +1458,7 @@ mod tests {
         // Image mode must NOT return a Bind-only entry.
         assert!(
             store
-                .list_shared_layers("hone_toy-jq", ShareMode::Image)
+                .list_shared_layers(&bp, ShareMode::Image)
                 .unwrap()
                 .is_empty()
         );
@@ -1098,18 +1475,22 @@ mod tests {
         let store = Store::new(data.path());
         store
             .store_shared_bind(
-                "hone_toy-jq",
-                "jq",
-                "dig-a",
+                &SharedLayerKey::new(
+                    EscapedBuildpackId::new("hone_toy-jq").unwrap(),
+                    LayerName::new("jq").unwrap(),
+                    LayerDigest::from_bytes([0x0a; 32]),
+                ),
                 src_a.path(),
                 &LayerToml::default(),
             )
             .unwrap();
         store
             .store_shared_bind(
-                "hone_rust",
-                "toolchain",
-                "dig-b",
+                &SharedLayerKey::new(
+                    EscapedBuildpackId::new("hone_rust").unwrap(),
+                    LayerName::new("toolchain").unwrap(),
+                    LayerDigest::from_bytes([0x0b; 32]),
+                ),
                 src_b.path(),
                 &LayerToml::default(),
             )
@@ -1118,7 +1499,7 @@ mod tests {
         let all = store.list_all_shared_layers(ShareMode::Bind).unwrap();
         let keys: Vec<(&str, &str)> = all
             .iter()
-            .map(|l| (l.buildpack.as_str(), l.layer.as_str()))
+            .map(|l| (l.key.buildpack.as_str(), l.key.layer.as_str()))
             .collect();
         assert_eq!(
             keys,
@@ -1169,11 +1550,11 @@ mod tests {
         // Round-trip save & load.
         let index = CacheIndex {
             entries: vec![CacheIndexEntry {
-                buildpack: "hone_mise".into(),
-                layer: "tool-rust".into(),
-                digest: "deadbeef".into(),
-                metadata_hash: "meta-sha".into(),
-                lstat_tree_hash: "lstat-sha".into(),
+                buildpack: EscapedBuildpackId::new("hone_mise").unwrap(),
+                layer: LayerName::new("tool-rust").unwrap(),
+                digest: LayerDigest::from_bytes([0xde; 32]),
+                metadata_hash: MetadataHash::from_bytes([0xaa; 32]),
+                lstat_tree_hash: LstatTreeHash::from_bytes([0xbb; 32]),
             }],
         };
         store.save_cache_index(&project, &index).unwrap();
@@ -1197,9 +1578,14 @@ mod tests {
 
         let store = Store::new(data.path());
         let layer_toml = layer_toml_with_types(false, true, true, "1.0");
+        let key = SharedLayerKey::new(
+            EscapedBuildpackId::new("hone_mise").unwrap(),
+            LayerName::new("tool").unwrap(),
+            LayerDigest::from_bytes([0x11; 32]),
+        );
 
         let (b1, outcome1) = store
-            .store_shared_bind_cow("hone_mise", "tool", "dig1", src1.path(), &layer_toml)
+            .store_shared_bind_cow(&key, src1.path(), &layer_toml)
             .unwrap();
         assert!(matches!(
             outcome1,
@@ -1211,7 +1597,7 @@ mod tests {
         );
 
         let (b2, outcome2) = store
-            .store_shared_bind_cow("hone_mise", "tool", "dig1", src2.path(), &layer_toml)
+            .store_shared_bind_cow(&key, src2.path(), &layer_toml)
             .unwrap();
         assert_eq!(b1, b2);
         assert_eq!(outcome2, CloneOutcome::AlreadyPresent);
@@ -1227,7 +1613,10 @@ mod tests {
         }
 
         // No leftover staging directories.
-        let entry_dir = data.path().join("shared/hone_mise/tool/dig1");
+        let entry_dir = data
+            .path()
+            .join("shared/hone_mise/tool")
+            .join(key.digest.to_hex());
         let names: Vec<String> = fsutil::sorted_dir_entries_if_exists(&entry_dir)
             .unwrap()
             .into_iter()
@@ -1254,11 +1643,12 @@ mod tests {
 
         let store = Store::new(data.path());
         let layer_toml = layer_toml_with_types(true, true, true, "2.0");
+        let layer = LayerName::new("tool").unwrap();
         let outcome = store
             .hydrate_shared_layer(
                 content.path(),
                 bp_dir.path(),
-                "tool",
+                &layer,
                 &layer_toml,
                 Some(sboms.path()),
             )
@@ -1304,9 +1694,10 @@ mod tests {
         let layer_toml = layer_toml_with_types(false, true, true, "1.0");
 
         let missing_content = data.path().join("does-not-exist");
+        let tool = LayerName::new("tool").unwrap();
         assert!(
             store
-                .hydrate_shared_layer(&missing_content, bp_dir.path(), "tool", &layer_toml, None)
+                .hydrate_shared_layer(&missing_content, bp_dir.path(), &tool, &layer_toml, None)
                 .is_err()
         );
         assert!(!bp_dir.path().join("tool").exists());
@@ -1326,45 +1717,52 @@ mod tests {
         fs::write(src.path().join("bin"), "x").unwrap();
 
         let store = Store::new(data.path());
+        let bp = EscapedBuildpackId::new("hone_bp").unwrap();
+        let make_key = |name: &str, byte: u8| {
+            SharedLayerKey::new(
+                bp.clone(),
+                LayerName::new(name).unwrap(),
+                LayerDigest::from_bytes([byte; 32]),
+            )
+        };
 
         // 1. cache=true, launch=true with image.ref ONLY -> skipped (missing content/).
         let t_cl = layer_toml_with_types(true, true, true, "1.0");
         store
-            .record_shared_image("hone_bp", "a", "dig-no-content", "localhost/img:a", &t_cl)
+            .record_shared_image(&make_key("a", 0x01), "localhost/img:a", &t_cl)
             .unwrap();
 
         // 2. cache=true, launch=true with BOTH content/ and image.ref -> Image backing + content_path.
+        let key_b = make_key("b", 0x02);
         store
-            .store_shared_bind_cow("hone_bp", "b", "dig-both", src.path(), &t_cl)
+            .store_shared_bind_cow(&key_b, src.path(), &t_cl)
             .unwrap();
         store
-            .record_shared_image("hone_bp", "b", "dig-both", "localhost/img:b", &t_cl)
+            .record_shared_image(&key_b, "localhost/img:b", &t_cl)
             .unwrap();
 
         // 3. cache=true, launch=false with content/ ONLY -> Bind backing + content_path.
         let t_co = layer_toml_with_types(false, true, true, "1.0");
         store
-            .store_shared_bind_cow("hone_bp", "c", "dig-cache-only", src.path(), &t_co)
+            .store_shared_bind_cow(&make_key("c", 0x03), src.path(), &t_co)
             .unwrap();
 
         // 4. cache=false, launch=true with image.ref ONLY -> Image backing + content_path None.
         let t_lo = layer_toml_with_types(true, false, false, "1.0");
         store
-            .record_shared_image("hone_bp", "d", "dig-launch-only", "localhost/img:d", &t_lo)
+            .record_shared_image(&make_key("d", 0x04), "localhost/img:d", &t_lo)
             .unwrap();
 
         // 5. cache=false, launch=false with content/ -> skipped.
         let t_none = layer_toml_with_types(false, true, false, "1.0");
         store
-            .store_shared_bind_cow("hone_bp", "e", "dig-none", src.path(), &t_none)
+            .store_shared_bind_cow(&make_key("e", 0x05), src.path(), &t_none)
             .unwrap();
 
-        let found = store
-            .list_shared_layers("hone_bp", ShareMode::Image)
-            .unwrap();
+        let found = store.list_shared_layers(&bp, ShareMode::Image).unwrap();
         assert_eq!(found.len(), 3);
 
-        let by_layer = |name: &str| found.iter().find(|l| l.layer == name).unwrap();
+        let by_layer = |name: &str| found.iter().find(|l| l.key.layer == name).unwrap();
 
         let b = by_layer("b");
         assert!(b.is_cache());
@@ -1393,11 +1791,11 @@ mod tests {
 
         let index = CacheIndex {
             entries: vec![CacheIndexEntry {
-                buildpack: "hone_bp".into(),
-                layer: "tool".into(),
-                digest: "d1".into(),
-                metadata_hash: "m1".into(),
-                lstat_tree_hash: "l1".into(),
+                buildpack: EscapedBuildpackId::new("hone_bp").unwrap(),
+                layer: LayerName::new("tool").unwrap(),
+                digest: LayerDigest::from_bytes([0xd1; 32]),
+                metadata_hash: MetadataHash::from_bytes([0xa1; 32]),
+                lstat_tree_hash: LstatTreeHash::from_bytes([0xb1; 32]),
             }],
         };
         store.save_cache_index(&project, &index).unwrap();
@@ -1447,12 +1845,13 @@ mod tests {
 
         let store = Store::new(data.path());
         let layer_toml = layer_toml_with_types(false, true, true, "1.0");
+        let tool = LayerName::new("tool").unwrap();
 
         // 1. Symlinked bp_dir must be rejected without touching victim/.
         let sym_bp = layers.path().join("hone_sym");
         std::os::unix::fs::symlink(victim.path(), &sym_bp).unwrap();
         let err = store
-            .hydrate_shared_layer(content.path(), &sym_bp, "tool", &layer_toml, None)
+            .hydrate_shared_layer(content.path(), &sym_bp, &tool, &layer_toml, None)
             .unwrap_err();
         assert!(matches!(err, DaypackError::InvalidConfig(_)));
         assert!(victim.path().join("keep").is_file());
@@ -1465,7 +1864,7 @@ mod tests {
         std::os::unix::fs::symlink(victim.path(), &sym_layer).unwrap();
 
         store
-            .hydrate_shared_layer(content.path(), &real_bp, "tool", &layer_toml, None)
+            .hydrate_shared_layer(content.path(), &real_bp, &tool, &layer_toml, None)
             .unwrap();
         let meta = fs::symlink_metadata(&sym_layer).unwrap();
         assert!(meta.file_type().is_dir() && !meta.file_type().is_symlink());
@@ -1504,12 +1903,13 @@ mod tests {
         let store = Store::new(data.path());
         let layer_toml_v1 = layer_toml_with_types(false, true, true, "1.0");
         let layer_toml_v2 = layer_toml_with_types(false, true, true, "2.0");
+        let tool = LayerName::new("tool").unwrap();
 
         store
             .hydrate_shared_layer(
                 content_v1.path(),
                 bp_dir.path(),
-                "tool",
+                &tool,
                 &layer_toml_v1,
                 None,
             )
@@ -1518,7 +1918,7 @@ mod tests {
             .hydrate_shared_layer(
                 content_v2.path(),
                 bp_dir.path(),
-                "tool",
+                &tool,
                 &layer_toml_v2,
                 None,
             )
@@ -1582,9 +1982,10 @@ mod tests {
         let hash_same_launch = hash_layer_metadata(&layer_same_launch).unwrap();
         let hash_b = hash_layer_metadata(&layer_b).unwrap();
         let hash_none = hash_layer_metadata(&layer_none).unwrap();
-        assert_eq!(hash_a.len(), 64);
+        let hash_a_hex = hash_a.to_hex();
+        assert_eq!(hash_a_hex.len(), 64);
         assert!(
-            hash_a
+            hash_a_hex
                 .bytes()
                 .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
         );
@@ -1696,13 +2097,14 @@ mod tests {
 
         let store = Store::new(data.path());
         let new_toml = layer_toml_with_types(false, true, true, "2.0");
+        let tool = LayerName::new("tool").unwrap();
 
         // Case 1: Pre-stage symlinked SBOM fails before touching v1 at all.
         let err = store
             .hydrate_shared_layer(
                 content_new.path(),
                 bp_dir.path(),
-                "tool",
+                &tool,
                 &new_toml,
                 Some(sboms_sym.path()),
             )
@@ -1725,7 +2127,7 @@ mod tests {
             .hydrate_shared_layer(
                 content_new.path(),
                 bp_dir.path(),
-                "tool",
+                &tool,
                 &new_toml,
                 Some(sboms_ok.path()),
             )
@@ -1767,5 +2169,340 @@ mod tests {
             matches!(err, DaypackError::InvalidConfig(ref msg) if msg.contains("special file")),
             "expected InvalidConfig for FIFO, got {err:?}"
         );
+    }
+
+    #[test]
+    fn scan_shared_layers_follows_symlinked_root_with_zero_warnings() {
+        let data = TestTempDir::new("sym-root-data");
+        let real_shared = TestTempDir::new("sym-root-real");
+        let src = TestTempDir::new("sym-root-src");
+        fs::write(src.path().join("bin"), "ok").unwrap();
+
+        let shared_link = data.path().join("shared");
+        std::os::unix::fs::symlink(real_shared.path(), &shared_link).unwrap();
+
+        let store = Store::new(data.path());
+        let bp = EscapedBuildpackId::new("hone_bp").unwrap();
+        let layer = LayerName::new("tool").unwrap();
+        let digest = LayerDigest::from_bytes([0x42; 32]);
+        let key = SharedLayerKey::new(bp.clone(), layer, digest);
+        store
+            .store_shared_bind(&key, src.path(), &LayerToml::default())
+            .unwrap();
+
+        let (all, all_warnings) = store.scan_all_shared_layers(ShareMode::Bind).unwrap();
+        assert!(
+            all_warnings.is_empty(),
+            "unexpected warnings: {all_warnings:?}"
+        );
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].key, key);
+
+        let (one, one_warnings) = store.scan_shared_layers(&bp, ShareMode::Bind);
+        assert!(
+            one_warnings.is_empty(),
+            "unexpected warnings: {one_warnings:?}"
+        );
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].key, key);
+    }
+
+    #[test]
+    fn scan_shared_layers_warns_and_skips_symlink_and_non_utf8_dirs() {
+        use std::ffi::OsStr;
+
+        let data = TestTempDir::new("scan-warn-dirs");
+        let target = TestTempDir::new("scan-warn-target");
+        let src = TestTempDir::new("scan-warn-src");
+        fs::write(src.path().join("bin"), "valid").unwrap();
+
+        let store = Store::new(data.path());
+        let bp = EscapedBuildpackId::new("hone_bp").unwrap();
+        let sym_bp = EscapedBuildpackId::new("hone_sym").unwrap();
+        let good_layer = LayerName::new("good").unwrap();
+        let good_digest = LayerDigest::from_bytes([0x01; 32]);
+        let good_key = SharedLayerKey::new(bp.clone(), good_layer.clone(), good_digest);
+        store
+            .store_shared_bind(&good_key, src.path(), &LayerToml::default())
+            .unwrap();
+
+        let shared_root = data.path().join("shared");
+        let bp_dir = shared_root.join(&bp);
+
+        // Symlinked buildpack dir.
+        let sym_bp_path = shared_root.join(&sym_bp);
+        std::os::unix::fs::symlink(target.path(), &sym_bp_path).unwrap();
+
+        // Direct scan on symlinked shared/<bp>.
+        let (sym_bp_layers, sym_bp_warnings) = store.scan_shared_layers(&sym_bp, ShareMode::Bind);
+        assert!(sym_bp_layers.is_empty());
+        assert_eq!(
+            sym_bp_warnings,
+            vec![(
+                sym_bp_path.clone(),
+                "symlinked directory is not allowed".to_string()
+            )]
+        );
+
+        // Symlinked layer dir under shared/<bp>/.
+        let sym_layer_path = bp_dir.join("sym-layer");
+        std::os::unix::fs::symlink(target.path(), &sym_layer_path).unwrap();
+
+        // Non-UTF-8 layer dir name.
+        let non_utf8_layer = bp_dir.join(OsStr::from_bytes(b"bad-\xff-layer"));
+        fs::create_dir_all(&non_utf8_layer).unwrap();
+
+        // Non-UTF-8 digest dir name under a valid layer dir.
+        let non_utf8_digest = bp_dir
+            .join(&good_layer)
+            .join(OsStr::from_bytes(b"bad-\xfe-digest"));
+        fs::create_dir_all(&non_utf8_digest).unwrap();
+
+        let (bp_layers, bp_warnings) = store.scan_shared_layers(&bp, ShareMode::Bind);
+        assert_eq!(bp_layers.len(), 1);
+        assert_eq!(bp_layers[0].key, good_key);
+        assert_eq!(
+            bp_warnings,
+            vec![
+                (
+                    non_utf8_layer.clone(),
+                    "non-UTF-8 directory name".to_string()
+                ),
+                (
+                    non_utf8_digest.clone(),
+                    "non-UTF-8 directory name".to_string()
+                ),
+                (
+                    sym_layer_path.clone(),
+                    "symlinked directory is not allowed".to_string()
+                ),
+            ]
+        );
+
+        let (all_layers, all_warnings) = store.scan_all_shared_layers(ShareMode::Bind).unwrap();
+        assert_eq!(all_layers.len(), 1);
+        assert_eq!(all_layers[0].key, good_key);
+        assert_eq!(
+            all_warnings,
+            vec![
+                (non_utf8_layer, "non-UTF-8 directory name".to_string()),
+                (non_utf8_digest, "non-UTF-8 directory name".to_string()),
+                (
+                    sym_layer_path,
+                    "symlinked directory is not allowed".to_string()
+                ),
+                (
+                    sym_bp_path,
+                    "symlinked directory is not allowed".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn scan_shared_layers_warns_and_skips_corrupt_or_symlinked_payloads() {
+        let data = TestTempDir::new("scan-warn-payloads");
+        let outside = TestTempDir::new("scan-warn-outside");
+        fs::write(outside.path().join("ref.txt"), "localhost/img:leak\n").unwrap();
+
+        let store = Store::new(data.path());
+        let bp = EscapedBuildpackId::new("hone_bp").unwrap();
+        let entry_for = |layer: &str, byte: u8| {
+            let key = SharedLayerKey::new(
+                bp.clone(),
+                LayerName::new(layer).unwrap(),
+                LayerDigest::from_bytes([byte; 32]),
+            );
+            let dir = store.shared_entry_dir(&key);
+            fs::create_dir_all(&dir).unwrap();
+            (key, dir)
+        };
+
+        // 1. Symlinked content/ (bind mode).
+        let (sym_content_key, sym_content_dir) = entry_for("sym-content", 0x10);
+        fsutil::write_toml_atomic(
+            &sym_content_dir.join("layer.toml"),
+            &layer_toml_with_types(true, false, false, "1.0"),
+        )
+        .unwrap();
+        let sym_content_path = sym_content_dir.join("content");
+        std::os::unix::fs::symlink(outside.path(), &sym_content_path).unwrap();
+
+        // 2. Corrupt layer.toml.
+        let (_corrupt_key, corrupt_dir) = entry_for("corrupt-toml", 0x20);
+        let corrupt_toml_path = corrupt_dir.join("layer.toml");
+        fs::write(&corrupt_toml_path, "not = [valid toml").unwrap();
+
+        // 3. Symlinked image.ref (image mode).
+        let (sym_ref_key, sym_ref_dir) = entry_for("sym-ref", 0x30);
+        fsutil::write_toml_atomic(
+            &sym_ref_dir.join("layer.toml"),
+            &layer_toml_with_types(true, false, false, "1.0"),
+        )
+        .unwrap();
+        let sym_ref_path = sym_ref_dir.join("image.ref");
+        std::os::unix::fs::symlink(outside.path().join("ref.txt"), &sym_ref_path).unwrap();
+
+        // 4. Unreadable (non-UTF-8) image.ref (image mode).
+        let (_bad_ref_key, bad_ref_dir) = entry_for("bad-ref", 0x40);
+        fsutil::write_toml_atomic(
+            &bad_ref_dir.join("layer.toml"),
+            &layer_toml_with_types(true, false, false, "1.0"),
+        )
+        .unwrap();
+        let bad_ref_path = bad_ref_dir.join("image.ref");
+        fs::write(&bad_ref_path, [0xff, 0xfe]).unwrap();
+
+        // Bind scan warns on corrupt layer.toml and symlinked content/ (ignores image.ref).
+        let (bind_layers, bind_warnings) = store.scan_shared_layers(&bp, ShareMode::Bind);
+        assert!(bind_layers.is_empty());
+        assert_eq!(bind_warnings.len(), 2, "bind warnings: {bind_warnings:?}");
+        assert_eq!(bind_warnings[0].0, corrupt_toml_path);
+        assert!(
+            bind_warnings[0].1.contains("TOML"),
+            "unexpected corrupt toml reason: {}",
+            bind_warnings[0].1
+        );
+        assert_eq!(bind_warnings[1].0, sym_content_path);
+        assert_eq!(bind_warnings[1].1, "symlinked directory is not allowed");
+
+        // Image scan warns on non-UTF-8 image.ref, corrupt layer.toml, symlinked content/, and symlinked image.ref.
+        let (img_layers, img_warnings) = store.scan_shared_layers(&bp, ShareMode::Image);
+        assert!(img_layers.is_empty());
+        assert_eq!(img_warnings.len(), 4, "image warnings: {img_warnings:?}");
+        assert_eq!(img_warnings[0].0, bad_ref_path);
+        assert_eq!(img_warnings[1].0, corrupt_toml_path);
+        assert_eq!(img_warnings[2].0, sym_content_path);
+        assert_eq!(img_warnings[2].1, "symlinked directory is not allowed");
+        assert_eq!(img_warnings[3].0, sym_ref_path);
+        assert_eq!(img_warnings[3].1, "expected regular file");
+
+        // resolve_shared_backing must also refuse symlinked content/ and symlinked image.ref.
+        let mut images = BTreeSet::new();
+        images.insert(runtime::normalize_image_ref("localhost/img:leak").to_string());
+        assert!(
+            store
+                .resolve_shared_backing(&sym_content_key, ShareMode::Bind, true, &images)
+                .is_none()
+        );
+        fs::create_dir_all(sym_ref_dir.join("content")).unwrap();
+        assert!(
+            store
+                .resolve_shared_backing(&sym_ref_key, ShareMode::Image, true, &images)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn store_shared_bind_and_cow_reject_symlinked_content_without_deleting_source() {
+        let data = TestTempDir::new("sym-content-data");
+        let victim = TestTempDir::new("sym-content-victim");
+        let src_bind = TestTempDir::new("sym-content-src-bind");
+        let src_cow = TestTempDir::new("sym-content-src-cow");
+        fs::write(victim.path().join("keep"), "untouched").unwrap();
+        fs::write(src_bind.path().join("tool"), "bind-src").unwrap();
+        fs::write(src_cow.path().join("tool"), "cow-src").unwrap();
+
+        let store = Store::new(data.path());
+        let layer_toml = layer_toml_with_types(true, false, false, "1.0");
+        let key = SharedLayerKey::new(
+            EscapedBuildpackId::new("hone_bp").unwrap(),
+            LayerName::new("tool").unwrap(),
+            LayerDigest::from_bytes([0x55; 32]),
+        );
+        let entry_dir = store.shared_entry_dir(&key);
+        fs::create_dir_all(&entry_dir).unwrap();
+        let content_dir = entry_dir.join("content");
+        std::os::unix::fs::symlink(victim.path(), &content_dir).unwrap();
+
+        let err_bind = store
+            .store_shared_bind(&key, src_bind.path(), &layer_toml)
+            .unwrap_err();
+        assert!(
+            matches!(err_bind, DaypackError::InvalidConfig(_)),
+            "expected InvalidConfig for store_shared_bind, got {err_bind:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(src_bind.path().join("tool")).unwrap(),
+            "bind-src",
+            "store_shared_bind must not delete source dir on symlinked content/"
+        );
+
+        let err_cow = store
+            .store_shared_bind_cow(&key, src_cow.path(), &layer_toml)
+            .unwrap_err();
+        assert!(
+            matches!(err_cow, DaypackError::InvalidConfig(_)),
+            "expected InvalidConfig for store_shared_bind_cow, got {err_cow:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(src_cow.path().join("tool")).unwrap(),
+            "cow-src",
+            "store_shared_bind_cow must not delete source dir on symlinked content/"
+        );
+
+        assert_eq!(
+            fs::read_to_string(victim.path().join("keep")).unwrap(),
+            "untouched"
+        );
+        assert!(
+            !entry_dir.join("layer.toml").exists(),
+            "layer.toml must not be written when content/ is rejected"
+        );
+    }
+
+    #[test]
+    fn scan_all_shared_layers_warns_and_skips_unreadable_dirs() {
+        // Root bypasses POSIX 0000 directory read checks.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+
+        let data = TestTempDir::new("scan-unreadable");
+        let src = TestTempDir::new("scan-unreadable-src");
+        fs::write(src.path().join("bin"), "valid").unwrap();
+
+        let store = Store::new(data.path());
+        let good_bp = EscapedBuildpackId::new("hone_bp").unwrap();
+        let good_layer = LayerName::new("good").unwrap();
+        let good_key = SharedLayerKey::new(
+            good_bp.clone(),
+            good_layer,
+            LayerDigest::from_bytes([0x07; 32]),
+        );
+        store
+            .store_shared_bind(&good_key, src.path(), &LayerToml::default())
+            .unwrap();
+
+        let shared_root = data.path().join("shared");
+        let unreadable_bp = shared_root.join("lost+found");
+        let unreadable_layer = shared_root.join(&good_bp).join("locked-layer");
+        fs::create_dir_all(&unreadable_bp).unwrap();
+        fs::create_dir_all(&unreadable_layer).unwrap();
+        fs::set_permissions(&unreadable_bp, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(&unreadable_layer, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let result = store.scan_all_shared_layers(ShareMode::Bind);
+
+        // Restore permissions before assertions/drop so cleanup always succeeds cleanly.
+        let _ = fs::set_permissions(&unreadable_bp, fs::Permissions::from_mode(0o700));
+        let _ = fs::set_permissions(&unreadable_layer, fs::Permissions::from_mode(0o700));
+
+        let (layers, warnings) = result.unwrap();
+        assert_eq!(layers.len(), 1);
+        assert_eq!(layers[0].key, good_key);
+        let warned_paths: Vec<&Path> = warnings.iter().map(|(p, _)| p.as_path()).collect();
+        assert_eq!(
+            warned_paths,
+            vec![unreadable_layer.as_path(), unreadable_bp.as_path()],
+            "expected warnings for unreadable layer and bp dirs, got: {warnings:?}"
+        );
+        for (path, reason) in &warnings {
+            assert!(
+                reason.to_lowercase().contains("permission"),
+                "expected permission error warning for {}, got: {reason}",
+                path.display()
+            );
+        }
     }
 }

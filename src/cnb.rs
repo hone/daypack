@@ -1,6 +1,9 @@
+use std::borrow::Borrow;
 use std::collections::BTreeMap;
+use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
@@ -16,25 +19,278 @@ pub const EXEC_ENV_DEVELOPMENT: &str = "development";
 /// Default local base image tag built from `daypack/Containerfile`.
 pub const DEFAULT_BASE_IMAGE: &str = "localhost/daypack-base:fedora44";
 
-/// Escapes a CNB buildpack ID for filesystem paths by replacing `/` with `_`.
-pub fn escape_buildpack_id(id: &str) -> String {
-    id.replace('/', "_")
+macro_rules! impl_string_newtype {
+    ($ty:ident, $as_str_doc:literal) => {
+        impl $ty {
+            #[doc = $as_str_doc]
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl AsRef<str> for $ty {
+            fn as_ref(&self) -> &str {
+                self.as_str()
+            }
+        }
+
+        impl Borrow<str> for $ty {
+            fn borrow(&self) -> &str {
+                self.as_str()
+            }
+        }
+
+        impl fmt::Display for $ty {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl FromStr for $ty {
+            type Err = DaypackError;
+
+            fn from_str(s: &str) -> Result<Self> {
+                Self::new(s)
+            }
+        }
+
+        impl TryFrom<String> for $ty {
+            type Error = DaypackError;
+
+            fn try_from(value: String) -> Result<Self> {
+                Self::new(value)
+            }
+        }
+
+        impl TryFrom<&str> for $ty {
+            type Error = DaypackError;
+
+            fn try_from(value: &str) -> Result<Self> {
+                Self::new(value)
+            }
+        }
+
+        impl From<$ty> for String {
+            fn from(value: $ty) -> Self {
+                value.0
+            }
+        }
+
+        impl PartialEq<str> for $ty {
+            fn eq(&self, other: &str) -> bool {
+                self.as_str() == other
+            }
+        }
+
+        impl PartialEq<&str> for $ty {
+            fn eq(&self, other: &&str) -> bool {
+                self.as_str() == *other
+            }
+        }
+    };
 }
 
-/// Validates that `name` is safe both as an environment variable name and as a single filename
-/// inside `/platform/env` (preventing path traversal from `project.toml` or CLI `-e`).
-pub fn validate_env_name(name: &str) -> Result<()> {
-    if name.is_empty() || name.contains('=') || name.contains('\0') {
+fn validate_single_component(raw: &str, label: &str) -> Result<()> {
+    if raw.is_empty() || raw.contains('\0') || raw.contains('/') {
         return Err(DaypackError::InvalidConfig(format!(
-            "invalid env var name `{name}`"
+            "invalid {label} `{raw}`: must be a single path component"
         )));
     }
-    let mut components = Path::new(name).components();
-    match (components.next(), components.next()) {
-        (Some(Component::Normal(part)), None) if part == std::ffi::OsStr::new(name) => Ok(()),
-        _ => Err(DaypackError::InvalidConfig(format!(
-            "env var name `{name}` must be a single filename component, not a path"
-        ))),
+    let mut components = Path::new(raw).components();
+    let is_single_normal = matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(part)), None) if part == raw
+    );
+    if !is_single_normal {
+        return Err(DaypackError::InvalidConfig(format!(
+            "invalid {label} `{raw}`: must be a single path component"
+        )));
+    }
+    Ok(())
+}
+
+fn is_reserved_buildpack_id(raw: &str) -> bool {
+    ["app", "config", "generated", "sbom"]
+        .iter()
+        .any(|reserved| raw.eq_ignore_ascii_case(reserved))
+}
+
+/// Returns `true` for CNB-reserved layer filename stems (`store`, `launch`, `build`).
+pub(crate) fn is_reserved_layer_stem(stem: &str) -> bool {
+    matches!(stem, "store" | "launch" | "build")
+}
+
+/// Validated unescaped CNB buildpack ID (e.g. `"hone/mise"`).
+///
+/// Enforces: non-empty; every `/`-separated segment is a single normal path component;
+/// replacing `/` with `_` yields a valid [`EscapedBuildpackId`]; and the ID is not a
+/// CNB-reserved `/layers` directory name (`app`, `config`, `generated`, `sbom`, case-insensitive).
+///
+/// Intentionally does **not** implement `AsRef<Path>` so unescaped IDs cannot be joined
+/// onto filesystem paths without calling [`BuildpackId::escaped`]:
+///
+/// ```compile_fail
+/// use std::path::Path;
+/// use daypack::BuildpackId;
+///
+/// let id = BuildpackId::new("hone/mise").unwrap();
+/// let _ = Path::new("/layers").join(&id);
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct BuildpackId(String);
+
+impl BuildpackId {
+    /// Parses and validates an unescaped CNB buildpack ID.
+    pub fn new(raw: impl Into<String>) -> Result<Self> {
+        let value = raw.into();
+        if value.is_empty() {
+            return Err(DaypackError::InvalidConfig(
+                "invalid buildpack ID ``: must not be empty".to_string(),
+            ));
+        }
+        if is_reserved_buildpack_id(&value) {
+            return Err(DaypackError::InvalidConfig(format!(
+                "invalid buildpack ID `{value}`: reserved CNB /layers directory name"
+            )));
+        }
+        for segment in value.split('/') {
+            if validate_single_component(segment, "buildpack ID").is_err() {
+                return Err(DaypackError::InvalidConfig(format!(
+                    "invalid buildpack ID `{value}`: each `/`-separated segment must be a single normal path component"
+                )));
+            }
+        }
+        // Guarantee escaping `/` -> `_` always yields a valid EscapedBuildpackId.
+        EscapedBuildpackId::new(value.replace('/', "_"))?;
+        Ok(Self(value))
+    }
+
+    /// Infallibly escapes `/` → `_` into a filesystem-safe [`EscapedBuildpackId`].
+    pub fn escaped(&self) -> EscapedBuildpackId {
+        EscapedBuildpackId(self.0.replace('/', "_"))
+    }
+}
+
+// Intentionally omits `AsRef<Path>` (see rustdoc compile_fail test above).
+impl_string_newtype!(
+    BuildpackId,
+    "Returns the unescaped buildpack ID as a string slice."
+);
+
+/// Validated filesystem-escaped CNB buildpack ID (e.g. `"hone_mise"`).
+///
+/// Enforces: non-empty single normal path component and not a CNB-reserved `/layers`
+/// directory name (`app`, `config`, `generated`, `sbom`, case-insensitive).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct EscapedBuildpackId(String);
+
+impl EscapedBuildpackId {
+    /// Parses and validates an already-escaped buildpack directory name.
+    pub fn new(raw: impl Into<String>) -> Result<Self> {
+        let value = raw.into();
+        validate_single_component(&value, "escaped buildpack ID")?;
+        if is_reserved_buildpack_id(&value) {
+            return Err(DaypackError::InvalidConfig(format!(
+                "invalid escaped buildpack ID `{value}`: reserved CNB /layers directory name"
+            )));
+        }
+        Ok(Self(value))
+    }
+}
+
+impl_string_newtype!(
+    EscapedBuildpackId,
+    "Returns the escaped buildpack ID as a string slice."
+);
+
+impl AsRef<Path> for EscapedBuildpackId {
+    fn as_ref(&self) -> &Path {
+        Path::new(self.as_str())
+    }
+}
+
+/// Validated local CNB buildpack version safe as a single path component (e.g. `"0.1.0"`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct BuildpackVersion(String);
+
+impl BuildpackVersion {
+    /// Parses and validates a buildpack version string.
+    pub fn new(raw: impl Into<String>) -> Result<Self> {
+        let value = raw.into();
+        validate_single_component(&value, "buildpack version")?;
+        Ok(Self(value))
+    }
+}
+
+impl_string_newtype!(BuildpackVersion, "Returns the version as a string slice.");
+
+impl AsRef<Path> for BuildpackVersion {
+    fn as_ref(&self) -> &Path {
+        Path::new(self.as_str())
+    }
+}
+
+/// Validated CNB layer name safe as a single path component (e.g. `"tool-rust"`).
+///
+/// Enforces: non-empty single normal path component and not a CNB-reserved filename stem
+/// (`"store" | "launch" | "build"`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct LayerName(String);
+
+impl LayerName {
+    /// Parses and validates a CNB layer name.
+    pub fn new(raw: impl Into<String>) -> Result<Self> {
+        let value = raw.into();
+        validate_single_component(&value, "layer name")?;
+        if is_reserved_layer_stem(&value) {
+            return Err(DaypackError::InvalidConfig(format!(
+                "invalid layer name `{value}`: reserved CNB filename stem"
+            )));
+        }
+        Ok(Self(value))
+    }
+}
+
+impl_string_newtype!(LayerName, "Returns the layer name as a string slice.");
+
+impl AsRef<Path> for LayerName {
+    fn as_ref(&self) -> &Path {
+        Path::new(self.as_str())
+    }
+}
+
+/// Validated environment variable name safe both as an env key and as a filename
+/// inside `/platform/env`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct EnvVarName(String);
+
+impl EnvVarName {
+    /// Parses and validates an environment variable name.
+    pub fn new(raw: impl Into<String>) -> Result<Self> {
+        let value = raw.into();
+        validate_single_component(&value, "environment variable name")?;
+        if value.contains('=') {
+            return Err(DaypackError::InvalidConfig(format!(
+                "invalid environment variable name `{value}`: must not contain `=`"
+            )));
+        }
+        Ok(Self(value))
+    }
+}
+
+impl_string_newtype!(
+    EnvVarName,
+    "Returns the environment variable name as a string slice."
+);
+
+impl AsRef<Path> for EnvVarName {
+    fn as_ref(&self) -> &Path {
+        Path::new(self.as_str())
     }
 }
 
@@ -51,9 +307,9 @@ pub struct BuildpackDescriptor {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildpackInfo {
     /// Buildpack ID (e.g. `"hone/toy-jq"`).
-    pub id: String,
+    pub id: BuildpackId,
     /// Buildpack version (e.g. `"0.1.0"`).
-    pub version: String,
+    pub version: BuildpackVersion,
     /// Optional human-readable buildpack name.
     pub name: Option<String>,
 }
@@ -91,7 +347,7 @@ pub struct ProjectBuildpacksTable {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectGroupEntry {
     /// Buildpack ID (when referencing a buildpack already present in the builder).
-    pub id: Option<String>,
+    pub id: Option<BuildpackId>,
     /// Buildpack version (optional when referencing a builder buildpack).
     pub version: Option<String>,
     /// Local path or `file://` URI to a buildpack directory (resolved relative to `workspace`).
@@ -113,7 +369,7 @@ pub struct ProjectBuildSection {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EnvVar {
     /// Environment variable name.
-    pub name: String,
+    pub name: EnvVarName,
     /// Environment variable value.
     pub value: String,
 }
@@ -126,16 +382,16 @@ pub enum BuildpackRef {
         /// Canonical host path to the buildpack directory.
         path: PathBuf,
         /// Buildpack ID read from `buildpack.toml`.
-        id: String,
+        id: BuildpackId,
         /// Buildpack version read from `buildpack.toml`.
-        version: String,
+        version: BuildpackVersion,
         /// Whether marked optional in `order.toml`.
         optional: bool,
     },
     /// Buildpack already baked into the target builder image's `/cnb/buildpacks/`.
     BuilderProvided {
         /// Buildpack ID.
-        id: String,
+        id: BuildpackId,
         /// Optional buildpack version.
         version: Option<String>,
         /// Whether marked optional in `order.toml`.
@@ -151,7 +407,7 @@ pub struct CliBuildOverrides {
     /// Ordered `-b` / `--buildpack` overrides (local dir paths, `file://...`, `urn:cnb:builder:<id>`, or `id[@version]`).
     pub buildpacks: Vec<String>,
     /// `--env KEY=VAL` build-time environment overrides.
-    pub env: BTreeMap<String, String>,
+    pub env: BTreeMap<EnvVarName, String>,
 }
 
 /// Resolved build inputs after applying `CLI > project.toml > builder defaults` precedence.
@@ -162,7 +418,7 @@ pub struct ResolvedBuildConfig {
     /// Explicit buildpack group override; when `None`, no `<layers>/order.toml` is written so `detector` uses `/cnb/order.toml`.
     pub buildpacks: Option<Vec<BuildpackRef>>,
     /// Merged `/platform/env` variables (CLI overrides `project.toml` on key collision).
-    pub env: BTreeMap<String, String>,
+    pub env: BTreeMap<EnvVarName, String>,
 }
 
 /// CNB `order.toml` (`spec/platform.md#ordertoml-toml`).
@@ -183,7 +439,7 @@ pub struct OrderEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OrderBuildpack {
     /// Buildpack ID.
-    pub id: String,
+    pub id: BuildpackId,
     /// Optional buildpack version.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
@@ -204,7 +460,7 @@ pub struct GroupToml {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GroupElement {
     /// Buildpack ID.
-    pub id: String,
+    pub id: BuildpackId,
     /// Buildpack version.
     pub version: String,
     /// Optional Buildpack API version.
@@ -237,10 +493,10 @@ pub struct PlanEntry {
 }
 
 /// A `[[entries.providers]]` element in Platform API `plan.toml`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlanProvider {
     /// Provider buildpack or extension ID.
-    pub id: String,
+    pub id: BuildpackId,
     /// Provider version.
     #[serde(default)]
     pub version: String,
@@ -280,16 +536,16 @@ pub struct AnalyzedLayersMetadata {
 }
 
 /// A `[[metadata.buildpacks]]` entry inside `analyzed.toml` (`lifecycle/buildpack/files.go:279-284`).
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AnalyzedBuildpackMetadata {
     /// Buildpack ID (`key` in CNB `spec/platform.md:1589`).
-    pub key: String,
+    pub key: BuildpackId,
     /// Buildpack version.
     #[serde(default)]
     pub version: String,
     /// Launch layer entries keyed by layer name (`[metadata.buildpacks.layers.<name>]`).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub layers: BTreeMap<String, AnalyzedLayerMetadata>,
+    pub layers: BTreeMap<LayerName, AnalyzedLayerMetadata>,
 }
 
 /// A `[metadata.buildpacks.layers.<name>]` entry inside `analyzed.toml`
@@ -427,7 +683,7 @@ pub struct LaunchMetadataToml {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LaunchBuildpackMetadata {
     /// Buildpack ID.
-    pub id: String,
+    pub id: BuildpackId,
     /// Buildpack version.
     pub version: String,
     /// Buildpack API version.
@@ -464,12 +720,10 @@ pub fn resolve_build_config(
     let mut env = BTreeMap::new();
     if let Some(proj) = project {
         for var in &proj.io.buildpacks.build.env {
-            validate_env_name(&var.name)?;
             env.insert(var.name.clone(), var.value.clone());
         }
     }
     for (k, v) in &cli.env {
-        validate_env_name(k)?;
         env.insert(k.clone(), v.clone());
     }
 
@@ -508,7 +762,7 @@ pub fn build_order_toml(buildpacks: &[BuildpackRef]) -> OrderToml {
                 ..
             } => OrderBuildpack {
                 id: id.clone(),
-                version: Some(version.clone()),
+                version: Some(version.to_string()),
                 optional: *optional,
             },
             BuildpackRef::BuilderProvided {
@@ -592,14 +846,14 @@ fn resolve_cli_buildpack(workspace: &Path, raw: &str) -> Result<BuildpackRef> {
 fn parse_builder_id_ref(raw: &str) -> Result<BuildpackRef> {
     let (id, version) = match raw.split_once('@') {
         Some((id, ver)) if !id.is_empty() && !ver.is_empty() => {
-            (id.to_string(), Some(ver.to_string()))
+            (BuildpackId::new(id)?, Some(ver.to_string()))
         }
         Some(_) => {
             return Err(DaypackError::InvalidConfig(format!(
                 "invalid buildpack reference `{raw}`"
             )));
         }
-        None if !raw.is_empty() => (raw.to_string(), None),
+        None if !raw.is_empty() => (BuildpackId::new(raw)?, None),
         None => {
             return Err(DaypackError::InvalidConfig(
                 "empty buildpack reference".to_string(),
@@ -643,14 +897,17 @@ mod tests {
 
     #[test]
     fn escape_id_replaces_slashes() {
-        assert_eq!(escape_buildpack_id("hone/toy-jq"), "hone_toy-jq");
-        assert_eq!(escape_buildpack_id("a/b/c"), "a_b_c");
+        assert_eq!(
+            BuildpackId::new("hone/toy-jq").unwrap().escaped(),
+            "hone_toy-jq"
+        );
+        assert_eq!(BuildpackId::new("a/b/c").unwrap().escaped(), "a_b_c");
     }
 
     #[test]
-    fn validate_env_name_blocks_path_traversal_and_invalid_names() {
-        assert!(validate_env_name("TOY_JQ_VERSION").is_ok());
-        assert!(validate_env_name("FOO.BAR").is_ok());
+    fn env_var_name_blocks_path_traversal_and_invalid_names() {
+        assert!(EnvVarName::new("TOY_JQ_VERSION").is_ok());
+        assert!(EnvVarName::new("FOO.BAR").is_ok());
 
         for bad in [
             "",
@@ -665,7 +922,7 @@ mod tests {
             "FOO=BAR",
             "FOO\0BAR",
         ] {
-            let err = validate_env_name(bad).unwrap_err();
+            let err = EnvVarName::new(bad).unwrap_err();
             assert!(
                 matches!(err, DaypackError::InvalidConfig(_)),
                 "expected InvalidConfig for `{bad}`, got {err:?}"
@@ -674,28 +931,13 @@ mod tests {
     }
 
     #[test]
-    fn resolve_build_config_rejects_malicious_project_toml_env_name() {
-        let proj = ProjectDescriptor {
-            io: ProjectIoTable {
-                buildpacks: ProjectBuildpacksTable {
-                    build: ProjectBuildSection {
-                        env: vec![EnvVar {
-                            name: "/home/you/.bashrc".to_string(),
-                            value: "pwned".to_string(),
-                        }],
-                    },
-                    ..Default::default()
-                },
-            },
-        };
-        let err = resolve_build_config(
-            Path::new("/tmp"),
-            &CliBuildOverrides::default(),
-            Some(&proj),
-            DEFAULT_BASE_IMAGE,
-        )
-        .unwrap_err();
-        assert!(matches!(err, DaypackError::InvalidConfig(_)));
+    fn project_descriptor_rejects_malicious_project_toml_env_name() {
+        let raw = r#"
+[[io.buildpacks.build.env]]
+name = "/home/you/.bashrc"
+value = "pwned"
+"#;
+        assert!(toml::from_str::<ProjectDescriptor>(raw).is_err());
     }
 
     #[test]
@@ -733,7 +975,7 @@ mod tests {
         assert_eq!(
             resolved,
             BuildpackRef::BuilderProvided {
-                id: "paketo-buildpacks/rust".to_string(),
+                id: BuildpackId::new("paketo-buildpacks/rust").unwrap(),
                 version: Some("1.2.3".to_string()),
                 optional: false,
             }
@@ -744,7 +986,7 @@ mod tests {
         assert_eq!(
             urn,
             BuildpackRef::BuilderProvided {
-                id: "hone/toy-jq".to_string(),
+                id: BuildpackId::new("hone/toy-jq").unwrap(),
                 version: Some("0.1.0".to_string()),
                 optional: false,
             }
@@ -754,7 +996,7 @@ mod tests {
     #[test]
     fn build_order_omits_false_optional_and_none_version() {
         let order = build_order_toml(&[BuildpackRef::BuilderProvided {
-            id: "hone/toy-jq".to_string(),
+            id: BuildpackId::new("hone/toy-jq").unwrap(),
             version: None,
             optional: false,
         }]);
@@ -762,5 +1004,74 @@ mod tests {
         assert!(rendered.contains("id = \"hone/toy-jq\""));
         assert!(!rendered.contains("optional"));
         assert!(!rendered.contains("version"));
+    }
+
+    #[test]
+    fn identifier_newtypes_validate_and_escape_without_over_rejecting() {
+        for valid in ["hone/config", "app/x", "store", "build", "launch"] {
+            assert_eq!(BuildpackId::new(valid).unwrap().as_str(), valid);
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            "../escape",
+            "foo/../bar",
+            "/abs",
+            "foo/",
+            "a//b",
+            "a/./b",
+            "foo\0bar",
+            "app",
+            "config",
+            "generated",
+            "sbom",
+            "APP",
+            "Config",
+        ] {
+            assert!(matches!(
+                BuildpackId::new(bad),
+                Err(DaypackError::InvalidConfig(_))
+            ));
+        }
+
+        for valid in ["hone_config", "app_x", "store", "build", "launch"] {
+            assert_eq!(EscapedBuildpackId::new(valid).unwrap().as_str(), valid);
+        }
+        for bad in ["", ".", "..", "hone/mise", "foo/", "a\0b", "sbom", "APP"] {
+            assert!(matches!(
+                EscapedBuildpackId::new(bad),
+                Err(DaypackError::InvalidConfig(_))
+            ));
+        }
+
+        assert_eq!(BuildpackVersion::new("0.1.0-dev").unwrap(), "0.1.0-dev");
+        for bad in ["", ".", "..", "../1.0", "1.0/2.0", "/1.0", "1.0/", "1.0\0"] {
+            assert!(matches!(
+                BuildpackVersion::new(bad),
+                Err(DaypackError::InvalidConfig(_))
+            ));
+        }
+
+        for valid in [
+            "app",
+            "config",
+            "generated",
+            "sbom",
+            "Store",
+            "node.js",
+            "tool-rust",
+        ] {
+            assert_eq!(LayerName::new(valid).unwrap().as_str(), valid);
+        }
+        for bad in [
+            "", ".", "..", "/abs", "a/b", "foo/", "foo/.", "foo\0bar", "store", "store/", "launch",
+            "launch/", "build", "build/",
+        ] {
+            assert!(
+                matches!(LayerName::new(bad), Err(DaypackError::InvalidConfig(_))),
+                "expected InvalidConfig for `{bad}`"
+            );
+        }
     }
 }

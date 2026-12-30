@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use daypack::cnb::{
     self, AnalyzedLayersMetadata, AnalyzedToml, BuildpackRef, CliBuildOverrides, GroupToml,
-    LayerToml, OrderToml, PlanToml, ProjectDescriptor, ResolvedBuildConfig,
+    LaunchMetadataToml, LayerToml, OrderToml, PlanToml, ProjectDescriptor, ResolvedBuildConfig,
 };
 use daypack::creator::{
     self, CONTAINER_CACHE_DIR, CONTAINER_DAYPACK_IMAGE_DIR, CONTAINER_DAYPACK_IMAGE_ENTRYPOINT,
@@ -14,11 +14,13 @@ use daypack::creator::{
     HydrationRequestEntry, SHARED_LAYERS_FILENAME, SharedLayerEntry, SharedLayersToml,
 };
 use daypack::{
-    BuildOptions, BuildPhaseTimings, BuildReport, CacheIndex, CacheIndexEntry, CloneOutcome,
-    ContainerOutput, ContainerRuntime, ContainerSpec, ContainerStdio, CreatorLiteOptions,
-    CreatorMode, Daypack, DaypackError, InspectReport, LayerBacking, LayerOutcome, LayerReport,
-    MountKind, PhaseTimings, PodmanRuntime, ProjectManifest, ResolvedCreator, ShareMode,
-    SharedLayer, Store, normalize_image_ref,
+    BuildOptions, BuildPhaseTimings, BuildReport, BuildpackId, BuildpackVersion, CacheIndex,
+    CacheIndexEntry, CloneOutcome, ContainerOutput, ContainerRuntime, ContainerSpec,
+    ContainerStdio, CreatorLiteOptions, CreatorMode, Daypack, DaypackError, EnvVarName,
+    EscapedBuildpackId, InspectReport, LaunchLayerMount, LayerBacking, LayerDigest, LayerName,
+    LayerOutcome, LayerReport, LstatTreeHash, MetadataHash, MountKind, PhaseTimings, PodmanRuntime,
+    ProjectManifest, ResolvedCreator, RestoreHandle, ShareMode, SharedLayer, SharedLayerKey, Store,
+    normalize_image_ref,
 };
 
 // ---------------------------------------------------------------------------
@@ -780,6 +782,7 @@ impl ContainerRuntime for FakeRuntime {
 }
 
 fn assert_send_sync_static<T: Send + Sync + 'static>() {}
+fn assert_copy<T: Copy>() {}
 
 // ---------------------------------------------------------------------------
 // INV-1: Send + Sync & Typed Error Propagation
@@ -819,6 +822,20 @@ fn test_inv1_send_sync_and_typed_errors() {
     assert_send_sync_static::<ResolvedBuildConfig>();
     assert_send_sync_static::<LayerToml>();
     assert_send_sync_static::<PlanToml>();
+    assert_send_sync_static::<BuildpackId>();
+    assert_send_sync_static::<EscapedBuildpackId>();
+    assert_send_sync_static::<BuildpackVersion>();
+    assert_send_sync_static::<LayerName>();
+    assert_send_sync_static::<EnvVarName>();
+    assert_send_sync_static::<LayerDigest>();
+    assert_send_sync_static::<MetadataHash>();
+    assert_send_sync_static::<LstatTreeHash>();
+    assert_send_sync_static::<SharedLayerKey>();
+    assert_send_sync_static::<RestoreHandle>();
+    assert_copy::<LayerDigest>();
+    assert_copy::<MetadataHash>();
+    assert_copy::<LstatTreeHash>();
+    assert_copy::<RestoreHandle>();
     assert_eq!(ShareMode::default(), ShareMode::Bind);
     assert_eq!(CreatorMode::default(), CreatorMode::Default);
 
@@ -956,7 +973,7 @@ value = "from-project"
 
     // With CLI overrides, CLI wins over project.toml while preserving non-colliding project env.
     let mut cli_env = BTreeMap::new();
-    cli_env.insert("FOO".to_string(), "from-cli".to_string());
+    cli_env.insert(EnvVarName::new("FOO").unwrap(), "from-cli".to_string());
     let from_cli = cnb::resolve_build_config(
         ws.path(),
         &CliBuildOverrides {
@@ -1146,7 +1163,7 @@ fn test_inv4_zero_erofs_immutability_and_allowlist_security() {
     );
 
     let (digest_v1, path_v1) = match &r1.layers[0].backing {
-        LayerBacking::Bind { digest, path } => (digest.clone(), path.clone()),
+        LayerBacking::Bind { digest, path } => (*digest, path.clone()),
         other => panic!("expected Bind backing, got {other:?}"),
     };
     let v1_bin = fs::read_to_string(path_v1.join("bin/jq")).expect("read shared v1.7 binary");
@@ -1158,7 +1175,7 @@ fn test_inv4_zero_erofs_immutability_and_allowlist_security() {
     assert_eq!(r2.layers[0].outcome, LayerOutcome::Built);
 
     let (digest_v2, path_v2) = match &r2.layers[0].backing {
-        LayerBacking::Bind { digest, path } => (digest.clone(), path.clone()),
+        LayerBacking::Bind { digest, path } => (*digest, path.clone()),
         other => panic!("expected Bind backing, got {other:?}"),
     };
     assert_ne!(
@@ -2141,7 +2158,7 @@ fn test_inv12_cross_project_cached_build_layer_sharing_and_adaptive_containers()
         LayerBacking::Bind { digest, path } => {
             assert!(path.starts_with(data.path().join("shared")));
             assert!(path.join("bin/rustc").is_file());
-            digest.clone()
+            *digest
         }
         other => panic!("expected shared Bind backing, got {other:?}"),
     };
@@ -2573,7 +2590,7 @@ fn test_inv15_lstat_warm_export_tamper_detection_and_cache_index() {
         "manifest.toml must stay strictly launch-only"
     );
     let (digest1, shared_path1) = match &rep1.layers[0].backing {
-        LayerBacking::Bind { digest, path } => (digest.clone(), path.clone()),
+        LayerBacking::Bind { digest, path } => (*digest, path.clone()),
         other => panic!("expected Bind backing, got {other:?}"),
     };
     let orig_bytes = fs::read(shared_path1.join("bin/rustc")).unwrap();
@@ -2592,7 +2609,7 @@ fn test_inv15_lstat_warm_export_tamper_detection_and_cache_index() {
     let rep3 = daypack.build(&opts).expect("mutated build");
     assert_eq!(rep3.layers[0].outcome, LayerOutcome::Built);
     let digest3 = match &rep3.layers[0].backing {
-        LayerBacking::Bind { digest, .. } => digest.clone(),
+        LayerBacking::Bind { digest, .. } => *digest,
         other => panic!("expected Bind backing, got {other:?}"),
     };
     assert_ne!(digest3, digest1, "in-place edit must produce a new digest");
@@ -2608,7 +2625,7 @@ fn test_inv15_lstat_warm_export_tamper_detection_and_cache_index() {
     let rep4 = daypack.build(&opts).expect("chmod build");
     assert_eq!(rep4.layers[0].outcome, LayerOutcome::Built);
     let digest4 = match &rep4.layers[0].backing {
-        LayerBacking::Bind { digest, .. } => digest.clone(),
+        LayerBacking::Bind { digest, .. } => *digest,
         other => panic!("expected Bind backing, got {other:?}"),
     };
     assert_ne!(digest4, digest3, "chmod must produce a new digest");
@@ -2683,23 +2700,26 @@ fn test_inv16_image_mode_retains_content_for_cache_and_skips_launch_false_image(
         .find(|l| l.layer == "tool-rust")
         .unwrap();
     let rust_digest = match &rust_a.backing {
-        LayerBacking::Image { digest, .. } => digest.clone(),
+        LayerBacking::Image { digest, .. } => *digest,
         other => panic!("expected Image backing for tool-rust, got {other:?}"),
     };
     let mise_a = rep_a.layers.iter().find(|l| l.layer == "mise").unwrap();
     let mise_digest = match &mise_a.backing {
-        LayerBacking::Bind { digest, .. } => digest.clone(),
+        LayerBacking::Bind { digest, .. } => *digest,
         other => panic!("expected Bind/content backing for launch=false mise, got {other:?}"),
     };
 
     let rust_entry = data
         .path()
         .join("shared/hone_mise/tool-rust")
-        .join(&rust_digest);
+        .join(rust_digest.to_hex());
     assert!(rust_entry.join("content/bin/rustc").is_file());
     assert!(rust_entry.join("image.ref").is_file());
 
-    let mise_entry = data.path().join("shared/hone_mise/mise").join(&mise_digest);
+    let mise_entry = data
+        .path()
+        .join("shared/hone_mise/mise")
+        .join(mise_digest.to_hex());
     assert!(mise_entry.join("content/bin/mise").is_file());
     assert!(
         !mise_entry.join("image.ref").exists(),
@@ -2797,11 +2817,12 @@ fn test_inv17_cnb_eight_row_compliance_and_atomic_hydration() {
         "[types]\nbuild = true\ncache = true\nlaunch = true\n\n[metadata]\nversion = \"1.85.0\"\n",
     )
     .unwrap();
+    let tool_rust = LayerName::new("tool-rust").unwrap();
     let err = store
         .hydrate_shared_layer(
             &staging.path().join("does-not-exist"),
             &bp_dir,
-            "tool-rust",
+            &tool_rust,
             &layer_toml,
             None,
         )
@@ -2945,4 +2966,1048 @@ fn test_inv18_hydration_security_boundary_and_anti_spoofing() {
         .is_err(),
         "SharedLayerEntry must reject unknown fields"
     );
+}
+
+// ---------------------------------------------------------------------------
+// INV-19: Validated CNB Identifiers & Path-Join Safety
+// ---------------------------------------------------------------------------
+
+// Checks INV-19: BuildpackId, EscapedBuildpackId, BuildpackVersion, LayerName, and EnvVarName accept valid CNB edge cases without over-rejecting, reject empty/traversal/reserved values at construction (InvalidConfig) and TOML deserialization (Toml), preserve flat TOML wire format and deny_unknown_fields, and make BuildpackId::escaped() infallible.
+#[test]
+fn test_inv19_validated_cnb_identifiers_and_toml_boundaries() {
+    // 1. Valid CNB identifiers (including non-over-rejected edge cases) & infallible BuildpackId::escaped().
+    let bp = BuildpackId::new("hone/toy-jq").expect("valid BuildpackId");
+    assert_eq!(bp.as_str(), "hone/toy-jq");
+    assert_eq!(bp, "hone/toy-jq");
+    assert_eq!(bp.escaped(), "hone_toy-jq");
+    assert_eq!(
+        BuildpackId::new("a/b/c").expect("nested id").escaped(),
+        "a_b_c"
+    );
+    assert_eq!(
+        BuildpackId::new("io.buildpacks.samples/bp")
+            .expect("dotted id")
+            .escaped(),
+        "io.buildpacks.samples_bp"
+    );
+    // Multi-segment IDs containing reserved words and CNB layer stems must NOT be over-rejected.
+    for valid_bp in ["hone/config", "app/x", "store", "build", "launch"] {
+        let parsed = BuildpackId::new(valid_bp).expect("must not over-reject valid BuildpackId");
+        assert_eq!(parsed.as_str(), valid_bp);
+    }
+
+    let escaped = EscapedBuildpackId::new("hone_mise").expect("valid EscapedBuildpackId");
+    assert_eq!(escaped.as_str(), "hone_mise");
+    assert_eq!(
+        Path::new("/layers").join(&escaped),
+        Path::new("/layers/hone_mise")
+    );
+    for valid_escaped in ["hone_config", "app_x", "store", "build", "launch"] {
+        assert!(
+            EscapedBuildpackId::new(valid_escaped).is_ok(),
+            "EscapedBuildpackId must not over-reject `{valid_escaped}`"
+        );
+    }
+
+    let ver = BuildpackVersion::new("0.1.0-dev").expect("valid BuildpackVersion");
+    assert_eq!(ver.as_str(), "0.1.0-dev");
+    assert_eq!(
+        Path::new("/cnb/buildpacks").join(&escaped).join(&ver),
+        Path::new("/cnb/buildpacks/hone_mise/0.1.0-dev")
+    );
+
+    let layer = LayerName::new("tool-rust").expect("valid LayerName");
+    assert_eq!(layer.as_str(), "tool-rust");
+    assert_eq!(
+        Path::new("/layers/hone_mise").join(&layer),
+        Path::new("/layers/hone_mise/tool-rust")
+    );
+    // CNB buildpack reserved names and uppercase stems must NOT be over-rejected as LayerName.
+    for valid_layer in [
+        "app",
+        "config",
+        "generated",
+        "sbom",
+        "Store",
+        "Launch",
+        "Build",
+        "node.js",
+    ] {
+        assert!(
+            LayerName::new(valid_layer).is_ok(),
+            "LayerName must not over-reject `{valid_layer}`"
+        );
+    }
+
+    // ProjectPaths::exported_layer_toml_path preserves dotted layer stems (guards against with_extension bug).
+    let path_data = TempDir::new("inv19-dotted-layer");
+    let path_ws = TempDir::new("inv19-dotted-ws");
+    let path_store = Store::new(path_data.path());
+    let path_proj = path_store.project_paths(path_ws.path()).unwrap();
+    let dotted = LayerName::new("node.js").unwrap();
+    assert_eq!(
+        path_proj.exported_layer_toml_path(&escaped, &dotted),
+        path_proj.exported_bp_dir(&escaped).join("node.js.toml")
+    );
+
+    let env = EnvVarName::new("TOY_JQ_VERSION").expect("valid EnvVarName");
+    assert_eq!(env.as_str(), "TOY_JQ_VERSION");
+    assert_eq!(
+        Path::new("/platform/env").join(&env),
+        Path::new("/platform/env/TOY_JQ_VERSION")
+    );
+
+    // 2. Adversarial direct construction rejection -> DaypackError::InvalidConfig.
+    for bad in [
+        "",
+        ".",
+        "..",
+        "../escape",
+        "foo/../bar",
+        "/abs",
+        "foo/",
+        "a//b",
+        "a/./b",
+        "foo\0bar",
+        "app",
+        "config",
+        "generated",
+        "sbom",
+        "APP",
+        "Config",
+        "GENERATED",
+        "SbOm",
+    ] {
+        let err = BuildpackId::new(bad).unwrap_err();
+        assert!(
+            matches!(err, DaypackError::InvalidConfig(_)),
+            "BuildpackId must reject `{bad}` with InvalidConfig, got {err:?}"
+        );
+    }
+
+    for bad in [
+        "",
+        ".",
+        "..",
+        "hone/mise",
+        "../escape",
+        "/abs",
+        "foo/",
+        "foo/.",
+        "a\0b",
+        "app",
+        "config",
+        "generated",
+        "sbom",
+        "APP",
+        "Config",
+    ] {
+        let err = EscapedBuildpackId::new(bad).unwrap_err();
+        assert!(
+            matches!(err, DaypackError::InvalidConfig(_)),
+            "EscapedBuildpackId must reject `{bad}` with InvalidConfig, got {err:?}"
+        );
+    }
+
+    for bad in ["", ".", "..", "../1.0", "1.0/2.0", "/1.0", "1.0/", "1.0\0"] {
+        let err = BuildpackVersion::new(bad).unwrap_err();
+        assert!(
+            matches!(err, DaypackError::InvalidConfig(_)),
+            "BuildpackVersion must reject `{bad}` with InvalidConfig, got {err:?}"
+        );
+    }
+
+    for bad in [
+        "",
+        ".",
+        "..",
+        "../escape",
+        "/abs",
+        "a/b",
+        "foo/",
+        "foo/.",
+        "foo\0bar",
+        "store",
+        "launch",
+        "build",
+    ] {
+        let err = LayerName::new(bad).unwrap_err();
+        assert!(
+            matches!(err, DaypackError::InvalidConfig(_)),
+            "LayerName must reject `{bad}` with InvalidConfig, got {err:?}"
+        );
+    }
+
+    for bad in [
+        "",
+        ".",
+        "..",
+        "../escape",
+        "/home/user/.bashrc",
+        "FOO/BAR",
+        "FOO/",
+        "FOO=BAR",
+        "FOO\0BAR",
+    ] {
+        let err = EnvVarName::new(bad).unwrap_err();
+        assert!(
+            matches!(err, DaypackError::InvalidConfig(_)),
+            "EnvVarName must reject `{bad}` with InvalidConfig, got {err:?}"
+        );
+    }
+
+    // 3. Strict TOML loader boundary rejection -> DaypackError::Toml across every CNB & daypack file.
+    let ws = TempDir::new("inv19-toml-boundaries");
+    fs::write(
+        ws.path().join("project.toml"),
+        "[[io.buildpacks.build.env]]\nname = \"../../.bashrc\"\nvalue = \"x\"\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        cnb::load_project_descriptor(ws.path()),
+        Err(DaypackError::Toml { .. })
+    ));
+
+    fs::write(
+        ws.path().join("project.toml"),
+        "[[io.buildpacks.group]]\nid = \"config\"\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        cnb::load_project_descriptor(ws.path()),
+        Err(DaypackError::Toml { .. })
+    ));
+
+    let bad_bp_id = TempDir::new("inv19-bad-bp-id");
+    fs::write(
+        bad_bp_id.path().join("buildpack.toml"),
+        "api = \"0.12\"\n[buildpack]\nid = \"../escape\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        cnb::load_buildpack_descriptor(bad_bp_id.path()),
+        Err(DaypackError::Toml { .. })
+    ));
+
+    let bad_bp_ver = TempDir::new("inv19-bad-bp-ver");
+    fs::write(
+        bad_bp_ver.path().join("buildpack.toml"),
+        "api = \"0.12\"\n[buildpack]\nid = \"hone/ok\"\nversion = \"../../etc\"\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        cnb::load_buildpack_descriptor(bad_bp_ver.path()),
+        Err(DaypackError::Toml { .. })
+    ));
+
+    // Real file loader: creator::restore_layers rejects malformed group.toml, analyzed.toml, and shared-layers.toml with DaypackError::Toml.
+    let restore_root = TempDir::new("inv19-restore-toml");
+    let r_layers = restore_root.path().join("layers");
+    let r_cache = restore_root.path().join("cache");
+    fs::create_dir_all(&r_layers).unwrap();
+    fs::create_dir_all(&r_cache).unwrap();
+    fs::write(
+        r_layers.join("analyzed.toml"),
+        "[run-image]\nimage = \"base\"\n[run-image.target]\nos = \"linux\"\narch = \"amd64\"\n",
+    )
+    .unwrap();
+    fs::write(
+        r_layers.join("group.toml"),
+        "[[group]]\nid = \"sbom\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        creator::restore_layers(&r_layers, None),
+        Err(DaypackError::Toml { .. })
+    ));
+
+    fs::write(
+        r_layers.join("group.toml"),
+        "[[group]]\nid = \"hone/mise\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        r_layers.join("analyzed.toml"),
+        "[run-image]\nimage = \"base\"\n[run-image.target]\nos = \"linux\"\narch = \"amd64\"\n[[metadata.buildpacks]]\nkey = \"hone/mise\"\n[metadata.buildpacks.layers.\"../escape\"]\nsha = \"p0\"\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        creator::restore_layers(&r_layers, None),
+        Err(DaypackError::Toml { .. })
+    ));
+
+    fs::write(
+        r_layers.join("analyzed.toml"),
+        "[run-image]\nimage = \"base\"\n[run-image.target]\nos = \"linux\"\narch = \"amd64\"\n",
+    )
+    .unwrap();
+    fs::write(
+        r_cache.join(SHARED_LAYERS_FILENAME),
+        "[[layers]]\nid = \"s0\"\nbuildpack = \"hone/mise\"\nname = \"tool-rust\"\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        creator::restore_layers(&r_layers, Some(&r_cache)),
+        Err(DaypackError::Toml { .. })
+    ));
+
+    // Real file loader: Store::load_manifest rejects malformed buildpack, layer, or digest with DaypackError::Toml.
+    let mf_data = TempDir::new("inv19-manifest-data");
+    let mf_ws = TempDir::new("inv19-manifest-ws");
+    let mf_store = Store::new(mf_data.path());
+    let mf_proj = mf_store.project_paths(mf_ws.path()).unwrap();
+    mf_store.ensure_project_dirs(&mf_proj).unwrap();
+    for bad_manifest in [
+        format!(
+            "image = \"base\"\nshare_mode = \"bind\"\nworkspace = \"{}\"\n[[layers]]\nbuildpack = \"../escape\"\nlayer = \"jq\"\n[layers.backing]\nkind = \"local\"\npath = \"/tmp\"\n",
+            mf_ws.path().display()
+        ),
+        format!(
+            "image = \"base\"\nshare_mode = \"bind\"\nworkspace = \"{}\"\n[[layers]]\nbuildpack = \"hone_jq\"\nlayer = \"store\"\n[layers.backing]\nkind = \"local\"\npath = \"/tmp\"\n",
+            mf_ws.path().display()
+        ),
+        format!(
+            "image = \"base\"\nshare_mode = \"bind\"\nworkspace = \"{}\"\n[[layers]]\nbuildpack = \"hone_jq\"\nlayer = \"jq\"\n[layers.backing]\nkind = \"bind\"\ndigest = \"not-64-hex\"\npath = \"/tmp\"\n",
+            mf_ws.path().display()
+        ),
+    ] {
+        fs::write(&mf_proj.manifest_path, bad_manifest).unwrap();
+        assert!(matches!(
+            mf_store.load_manifest(&mf_proj),
+            Err(DaypackError::Toml { .. })
+        ));
+    }
+
+    // Remaining CNB spec TOML models: order.toml, plan.toml, config/metadata.toml.
+    assert!(
+        toml::from_str::<OrderToml>("[[order]]\n[[order.group]]\nid = \"../bad\"\n").is_err(),
+        "order.toml must reject traversal buildpack id"
+    );
+    assert!(
+        toml::from_str::<PlanToml>(
+            "[[entries]]\n[[entries.providers]]\nid = \"generated\"\nversion = \"0.1.0\"\n"
+        )
+        .is_err(),
+        "plan.toml must reject reserved buildpack id"
+    );
+    assert!(
+        toml::from_str::<LaunchMetadataToml>("[[buildpacks]]\nid = \"app\"\nversion = \"0.1.0\"\n")
+            .is_err(),
+        "config/metadata.toml must reject reserved buildpack id"
+    );
+
+    // 4. Flat TOML wire compatibility, golden Serde round-trip, & deny_unknown_fields.
+    let valid_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let flat_entry_toml = format!(
+        "buildpack = \"hone_mise\"\nlayer = \"tool-rust\"\ndigest = \"{valid_hex}\"\nmetadata_hash = \"{valid_hex}\"\nlstat_tree_hash = \"{valid_hex}\"\n"
+    );
+    let parsed_entry: CacheIndexEntry =
+        toml::from_str(&flat_entry_toml).expect("flat CacheIndexEntry wire format must parse");
+    assert_eq!(parsed_entry.buildpack, "hone_mise");
+    assert_eq!(parsed_entry.layer, "tool-rust");
+    assert_eq!(parsed_entry.digest.to_hex(), valid_hex);
+    let reserialized_entry = toml::to_string(&parsed_entry).expect("serialize CacheIndexEntry");
+    assert_eq!(
+        toml::from_str::<CacheIndexEntry>(&reserialized_entry).unwrap(),
+        parsed_entry
+    );
+    assert!(reserialized_entry.contains(&format!("digest = \"{valid_hex}\"")));
+    assert!(
+        toml::from_str::<CacheIndexEntry>(&format!("{flat_entry_toml}unknown_extra = 1\n"))
+            .is_err(),
+        "CacheIndexEntry must preserve deny_unknown_fields"
+    );
+
+    // Golden TOML round-trip for LaunchLayerMount (Bind & Image) and SharedLayerEntry.
+    let digest = valid_hex.parse::<LayerDigest>().unwrap();
+    for mount in [
+        LaunchLayerMount {
+            buildpack: escaped.clone(),
+            layer: layer.clone(),
+            backing: LayerBacking::Bind {
+                digest,
+                path: PathBuf::from("/tmp/content"),
+            },
+        },
+        LaunchLayerMount {
+            buildpack: escaped.clone(),
+            layer: layer.clone(),
+            backing: LayerBacking::Image {
+                digest,
+                reference: format!("localhost/cnb-layer/{valid_hex}"),
+            },
+        },
+    ] {
+        let rendered = toml::to_string(&mount).expect("serialize LaunchLayerMount");
+        assert!(rendered.contains("buildpack = \"hone_mise\""));
+        assert!(rendered.contains("layer = \"tool-rust\""));
+        assert!(rendered.contains(&format!("digest = \"{valid_hex}\"")));
+        assert_eq!(
+            toml::from_str::<LaunchLayerMount>(&rendered).unwrap(),
+            mount
+        );
+    }
+
+    let shared_entry = SharedLayerEntry {
+        id: RestoreHandle::Shared(7),
+        buildpack: escaped,
+        name: layer,
+        cache: true,
+        sbom_dir: Some("sboms/s7".to_string()),
+        metadata: toml::Table::new(),
+    };
+    let rendered_shared = toml::to_string(&shared_entry).expect("serialize SharedLayerEntry");
+    assert!(rendered_shared.contains("id = \"s7\""));
+    assert!(rendered_shared.contains("buildpack = \"hone_mise\""));
+    assert!(rendered_shared.contains("name = \"tool-rust\""));
+    assert_eq!(
+        toml::from_str::<SharedLayerEntry>(&rendered_shared).unwrap(),
+        shared_entry
+    );
+}
+
+// ---------------------------------------------------------------------------
+// INV-20: Fixed-Width `[u8; 32]` SHA-256 Types, `SharedLayerKey`, & Store Scan
+// ---------------------------------------------------------------------------
+
+// Checks INV-20: LayerDigest, MetadataHash, and LstatTreeHash are distinct Copy [u8; 32] nominal types enforcing strict 64-char lowercase hex with hex-matching Ord; corrupt cache-index.toml entries (single or mixed valid+corrupt) fall back to empty CacheIndex; list_shared_layers filters by buildpack/share_mode, orders by mtime desc then digest desc, ignores regular files, and skips symlinked, non-UTF-8, and non-conforming dirs under shared/.
+#[test]
+fn test_inv20_fixed_width_sha256_types_shared_layer_key_and_store_scan() {
+    use std::any::TypeId;
+    use std::os::unix::ffi::OsStrExt;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    assert_eq!(std::mem::size_of::<LayerDigest>(), 32);
+    assert_eq!(std::mem::size_of::<MetadataHash>(), 32);
+    assert_eq!(std::mem::size_of::<LstatTreeHash>(), 32);
+    // Distinct nominal types (guards against type-alias shortcuts).
+    assert_ne!(TypeId::of::<LayerDigest>(), TypeId::of::<MetadataHash>());
+    assert_ne!(TypeId::of::<LayerDigest>(), TypeId::of::<LstatTreeHash>());
+    assert_ne!(TypeId::of::<MetadataHash>(), TypeId::of::<LstatTreeHash>());
+
+    // 1. Worked independent byte/hex round-trips & distinct Debug formatting across all three types.
+    let bytes: [u8; 32] = [
+        0x00, 0x01, 0x09, 0x0a, 0x0f, 0x10, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef, 0xfe, 0xdc,
+        0xba, 0x98, 0x76, 0x54, 0x32, 0x10, 0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88,
+        0x99, 0xff,
+    ];
+    let expected_hex = "0001090a0f1023456789abcdeffedcba987654321000112233445566778899ff";
+
+    let ld = LayerDigest::from_bytes(bytes);
+    assert_eq!(ld.as_bytes(), &bytes);
+    assert_eq!(ld.to_hex(), expected_hex);
+    assert_eq!(ld.to_string(), expected_hex);
+    assert_eq!(
+        format!("{ld:?}"),
+        format!("LayerDigest(\"{expected_hex}\")")
+    );
+    assert_eq!(expected_hex.parse::<LayerDigest>().unwrap(), ld);
+
+    let mh = MetadataHash::from_bytes(bytes);
+    assert_eq!(mh.as_bytes(), &bytes);
+    assert_eq!(mh.to_hex(), expected_hex);
+    assert_eq!(
+        format!("{mh:?}"),
+        format!("MetadataHash(\"{expected_hex}\")")
+    );
+    assert_eq!(expected_hex.parse::<MetadataHash>().unwrap(), mh);
+
+    let lh = LstatTreeHash::from_bytes(bytes);
+    assert_eq!(lh.as_bytes(), &bytes);
+    assert_eq!(lh.to_hex(), expected_hex);
+    assert_eq!(
+        format!("{lh:?}"),
+        format!("LstatTreeHash(\"{expected_hex}\")")
+    );
+    assert_eq!(expected_hex.parse::<LstatTreeHash>().unwrap(), lh);
+
+    // 2. Strict rejection of wrong length, uppercase, non-hex, signed radix ("+a"), multi-byte UTF-8 ("é"), and traversal.
+    let short_63 = "a".repeat(63);
+    let long_65 = "a".repeat(65);
+    let upper_64 = "A".repeat(64);
+    let non_hex_64 = format!("{}g", "0".repeat(63));
+    let plus_hex_64 = "+a".repeat(32); // 64 bytes; catches naive u8::from_str_radix("+a", 16)!
+    let utf8_64_bytes = "é".repeat(32); // 64 UTF-8 bytes; catches panicking byte-slicing!
+    let traversal = "../".repeat(22);
+    for bad in [
+        "",
+        "abcd1234",
+        short_63.as_str(),
+        long_65.as_str(),
+        upper_64.as_str(),
+        non_hex_64.as_str(),
+        plus_hex_64.as_str(),
+        utf8_64_bytes.as_str(),
+        traversal.as_str(),
+    ] {
+        assert!(matches!(
+            bad.parse::<LayerDigest>(),
+            Err(DaypackError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            bad.parse::<MetadataHash>(),
+            Err(DaypackError::InvalidConfig(_))
+        ));
+        assert!(matches!(
+            bad.parse::<LstatTreeHash>(),
+            Err(DaypackError::InvalidConfig(_))
+        ));
+    }
+
+    // 3. Ordering parity with lowercase hex strings.
+    let d0 = LayerDigest::from_bytes([0x00; 32]);
+    let d9 = LayerDigest::from_bytes([0x09; 32]);
+    let da = LayerDigest::from_bytes([0x0a; 32]);
+    let df = LayerDigest::from_bytes([0xff; 32]);
+    assert!(d0 < d9 && d9 < da && da < df);
+    assert!(d0.to_hex() < d9.to_hex() && d9.to_hex() < da.to_hex() && da.to_hex() < df.to_hex());
+
+    // 4. SharedLayerKey, CacheIndexEntry::key(), and LaunchLayerMount::shared_key().
+    let bp = EscapedBuildpackId::new("hone_mise").unwrap();
+    let other_bp = EscapedBuildpackId::new("hone_other").unwrap();
+    let layer = LayerName::new("tool-rust").unwrap();
+    let key = SharedLayerKey::new(bp.clone(), layer.clone(), ld);
+    let entry = CacheIndexEntry {
+        buildpack: bp.clone(),
+        layer: layer.clone(),
+        digest: ld,
+        metadata_hash: mh,
+        lstat_tree_hash: lh,
+    };
+    assert_eq!(entry.key(), key);
+
+    let local_mount = LaunchLayerMount {
+        buildpack: bp.clone(),
+        layer: layer.clone(),
+        backing: LayerBacking::Local {
+            path: PathBuf::from("/tmp/local"),
+        },
+    };
+    assert_eq!(local_mount.shared_key(), None);
+    let bind_mount = LaunchLayerMount {
+        buildpack: bp.clone(),
+        layer: layer.clone(),
+        backing: LayerBacking::Bind {
+            digest: ld,
+            path: PathBuf::from("/tmp/bind"),
+        },
+    };
+    assert_eq!(bind_mount.shared_key(), Some(key.clone()));
+    let image_mount = LaunchLayerMount {
+        buildpack: bp.clone(),
+        layer: layer.clone(),
+        backing: LayerBacking::Image {
+            digest: ld,
+            reference: format!("localhost/cnb-layer/{ld}"),
+        },
+    };
+    assert_eq!(image_mount.shared_key(), Some(key.clone()));
+
+    // 5. Corrupt hashes or identifiers in cache-index.toml (including mixed valid + corrupt entries)
+    //    trigger safe warn-and-ignore fallback to empty CacheIndex.
+    let data = TempDir::new("inv20-store");
+    let ws = TempDir::new("inv20-ws");
+    let store = Store::new(data.path());
+    let project = store.project_paths(ws.path()).unwrap();
+    store.ensure_project_dirs(&project).unwrap();
+    let valid_entry_toml = format!(
+        "[[entries]]\nbuildpack = \"hone_mise\"\nlayer = \"tool-rust\"\ndigest = \"{expected_hex}\"\nmetadata_hash = \"{expected_hex}\"\nlstat_tree_hash = \"{expected_hex}\"\n"
+    );
+    for bad_cache_toml in [
+        format!(
+            "[[entries]]\nbuildpack = \"hone_mise\"\nlayer = \"tool-rust\"\ndigest = \"short\"\nmetadata_hash = \"{expected_hex}\"\nlstat_tree_hash = \"{expected_hex}\"\n"
+        ),
+        format!(
+            "[[entries]]\nbuildpack = \"hone_mise\"\nlayer = \"tool-rust\"\ndigest = \"{expected_hex}\"\nmetadata_hash = \"{}\"\nlstat_tree_hash = \"{expected_hex}\"\n",
+            "A".repeat(64)
+        ),
+        format!(
+            "[[entries]]\nbuildpack = \"hone_mise\"\nlayer = \"tool-rust\"\ndigest = \"{expected_hex}\"\nmetadata_hash = \"{expected_hex}\"\nlstat_tree_hash = \"not-hex\"\n"
+        ),
+        format!(
+            "[[entries]]\nbuildpack = \"../escape\"\nlayer = \"tool-rust\"\ndigest = \"{expected_hex}\"\nmetadata_hash = \"{expected_hex}\"\nlstat_tree_hash = \"{expected_hex}\"\n"
+        ),
+        format!(
+            "{valid_entry_toml}\n[[entries]]\nbuildpack = \"hone_mise\"\nlayer = \"store\"\ndigest = \"{expected_hex}\"\nmetadata_hash = \"{expected_hex}\"\nlstat_tree_hash = \"{expected_hex}\"\n"
+        ),
+    ] {
+        fs::write(&project.cache_index_path, bad_cache_toml).unwrap();
+        assert_eq!(
+            store.load_cache_index(&project).unwrap(),
+            CacheIndex::default(),
+            "corrupt entry in cache-index.toml must fall back cleanly to empty CacheIndex"
+        );
+    }
+
+    // 6. Multi-buildpack filtering, 3-digest mtime + descending-digest tie-break ordering,
+    //    Image/Off mode filtering, and full stray-entry matrix under shared/.
+    let src = TempDir::new("inv20-valid-layer");
+    fs::write(src.path().join("bin"), "ok").unwrap();
+    let launch_toml: LayerToml = toml::from_str("[types]\nlaunch = true\n").unwrap();
+
+    let dig_old = LayerDigest::from_bytes([0xee; 32]);
+    let dig_tie_lo = LayerDigest::from_bytes([0x11; 32]);
+    let dig_tie_hi = LayerDigest::from_bytes([0x99; 32]);
+
+    let key_old = SharedLayerKey::new(bp.clone(), layer.clone(), dig_old);
+    let key_tie_lo = SharedLayerKey::new(bp.clone(), layer.clone(), dig_tie_lo);
+    let key_tie_hi = SharedLayerKey::new(bp.clone(), layer.clone(), dig_tie_hi);
+    let key_other_bp = SharedLayerKey::new(other_bp.clone(), layer.clone(), dig_tie_hi);
+
+    for k in [&key_old, &key_tie_lo, &key_tie_hi, &key_other_bp] {
+        store
+            .store_shared_bind_cow(k, src.path(), &launch_toml)
+            .unwrap();
+    }
+    // Also record an Image backing ONLY for `key_tie_lo` to test ShareMode::Image filtering.
+    store
+        .record_shared_image(
+            &key_tie_lo,
+            &format!("localhost/cnb-layer/{dig_tie_lo}"),
+            &launch_toml,
+        )
+        .unwrap();
+
+    // Set explicit deterministic mtimes: `key_old` at t=1000, both tie keys at t=2000.
+    let set_mtime = |k: &SharedLayerKey, secs: u64| {
+        let p = data
+            .path()
+            .join("shared")
+            .join(&k.buildpack)
+            .join(&k.layer)
+            .join(k.digest.to_hex())
+            .join("layer.toml");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(secs))
+            .unwrap();
+    };
+    set_mtime(&key_old, 1_000);
+    set_mtime(&key_tie_lo, 2_000);
+    set_mtime(&key_tie_hi, 2_000);
+    set_mtime(&key_other_bp, 3_000);
+
+    // Plant stray files, non-conforming dirs, uppercase hex dir, non-UTF-8 dir, and symlinks under shared/.
+    fs::write(data.path().join("shared/.DS_Store"), "junk").unwrap();
+    fs::write(data.path().join("shared/hone_mise/.DS_Store"), "junk").unwrap();
+    fs::write(
+        data.path().join("shared/hone_mise/tool-rust/.DS_Store"),
+        "junk",
+    )
+    .unwrap();
+
+    fs::create_dir_all(
+        data.path()
+            .join("shared/config/tool")
+            .join(expected_hex)
+            .join("content"),
+    )
+    .unwrap();
+    fs::write(
+        data.path()
+            .join("shared/config/tool")
+            .join(expected_hex)
+            .join("layer.toml"),
+        "[types]\nlaunch = true\n",
+    )
+    .unwrap();
+    fs::create_dir_all(
+        data.path()
+            .join("shared/hone_mise/store")
+            .join(expected_hex)
+            .join("content"),
+    )
+    .unwrap();
+    fs::write(
+        data.path()
+            .join("shared/hone_mise/store")
+            .join(expected_hex)
+            .join("layer.toml"),
+        "[types]\nlaunch = true\n",
+    )
+    .unwrap();
+    for bad_dig in ["not-a-sha256", &"A".repeat(64)] {
+        let d = data.path().join("shared/hone_mise/tool-rust").join(bad_dig);
+        fs::create_dir_all(d.join("content")).unwrap();
+        fs::write(d.join("layer.toml"), "[types]\nlaunch = true\n").unwrap();
+    }
+    // Non-UTF-8 directory name at buildpack level (must be skipped cleanly, not lossily aliased).
+    let non_utf8_bp = data
+        .path()
+        .join("shared")
+        .join(std::ffi::OsStr::from_bytes(b"bad_\xff_bp"));
+    fs::create_dir_all(non_utf8_bp.join("tool").join(expected_hex).join("content")).unwrap();
+    fs::write(
+        non_utf8_bp
+            .join("tool")
+            .join(expected_hex)
+            .join("layer.toml"),
+        "[types]\nlaunch = true\n",
+    )
+    .unwrap();
+    // Symlinked buildpack dir exposing `hone_mise` under an alias must NOT be followed.
+    std::os::unix::fs::symlink(
+        data.path().join("shared/hone_mise"),
+        data.path().join("shared/symlink_alias"),
+    )
+    .unwrap();
+    // Symlinked digest dir must NOT be followed.
+    std::os::unix::fs::symlink(
+        data.path()
+            .join("shared/hone_mise/tool-rust")
+            .join(dig_tie_hi.to_hex()),
+        data.path()
+            .join("shared/hone_mise/tool-rust")
+            .join(expected_hex),
+    )
+    .unwrap();
+
+    // Buildpack filtering + mtime desc + digest desc tie-break ordering.
+    let by_bp = store.list_shared_layers(&bp, ShareMode::Bind).unwrap();
+    let got_keys: Vec<SharedLayerKey> = by_bp.into_iter().map(|l| l.key).collect();
+    assert_eq!(
+        got_keys,
+        vec![key_tie_hi.clone(), key_tie_lo.clone(), key_old.clone()],
+        "list_shared_layers must filter to escaped_bp and order newest mtime first, then digest desc"
+    );
+
+    // ShareMode::Image filters to entries with image.ref; ShareMode::Off returns empty.
+    let img_only = store.list_shared_layers(&bp, ShareMode::Image).unwrap();
+    assert_eq!(
+        img_only.iter().map(|l| &l.key).collect::<Vec<_>>(),
+        vec![&key_tie_lo]
+    );
+    assert!(
+        store
+            .list_shared_layers(&bp, ShareMode::Off)
+            .unwrap()
+            .is_empty()
+    );
+
+    // list_all_shared_layers aggregates both valid buildpacks and skips all stray/symlink/non-UTF-8 dirs.
+    let all = store.list_all_shared_layers(ShareMode::Bind).unwrap();
+    assert_eq!(all.len(), 4);
+    assert!(all.iter().any(|l| l.key == key_other_bp));
+    assert!(all.iter().all(|l| l.key.buildpack != "symlink_alias"));
+    assert!(
+        store
+            .list_all_shared_layers(ShareMode::Off)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// INV-21: `RestoreHandle` Canonical Round-Trip & Allowlist Tamper Resilience
+// ---------------------------------------------------------------------------
+
+// Checks INV-21: RestoreHandle strictly round-trips canonical "p<n>"/"s<n>" strings (rejecting empty, leading zeros, signs, overflow, non-ASCII digits, multi-byte prefixes, unknown prefixes, and traversal) across Display/FromStr/Serde, while end-to-end host allowlist resolution rejects both non-handle strings and well-formed unauthorized handles ("s999", "p01", "", "sha256:...") without failing analyzed.toml parsing.
+#[test]
+fn test_inv21_restore_handle_canonical_roundtrip_and_tamper_resilience() {
+    for (handle, expected) in [
+        (RestoreHandle::Prior(0), "p0"),
+        (RestoreHandle::Prior(42), "p42"),
+        (RestoreHandle::Shared(0), "s0"),
+        (RestoreHandle::Shared(999), "s999"),
+    ] {
+        assert_eq!(handle.to_string(), expected);
+        assert_eq!(expected.parse::<RestoreHandle>().unwrap(), handle);
+    }
+
+    let overflow = format!("p{}0", usize::MAX);
+    for bad in [
+        "",
+        "p",
+        "s",
+        "p00",
+        "p01",
+        "s00",
+        "s01",
+        "p-1",
+        "s+1",
+        "P0",
+        "S0",
+        "x0",
+        " s0",
+        "s0 ",
+        "s0/..",
+        "/etc/shadow",
+        "p１",
+        "é0",
+        overflow.as_str(),
+        "s999999999999999999999999999999999999999",
+    ] {
+        let err = bad.parse::<RestoreHandle>().unwrap_err();
+        assert!(
+            matches!(err, DaypackError::InvalidConfig(_)),
+            "RestoreHandle must reject `{bad}` with InvalidConfig, got {err:?}"
+        );
+    }
+
+    // SharedLayerEntry enforces RestoreHandle at TOML parse time.
+    let valid_entry: SharedLayerEntry = toml::from_str(
+        "id = \"s12\"\nbuildpack = \"hone_mise\"\nname = \"tool-rust\"\ncache = true\n",
+    )
+    .expect("valid SharedLayerEntry");
+    assert_eq!(valid_entry.id, RestoreHandle::Shared(12));
+    assert!(
+        toml::from_str::<SharedLayerEntry>(
+            "id = \"s01\"\nbuildpack = \"hone_mise\"\nname = \"tool-rust\"\n"
+        )
+        .is_err(),
+        "SharedLayerEntry must reject non-canonical leading-zero handle"
+    );
+    assert!(
+        toml::from_str::<SharedLayerEntry>(
+            "id = \"/etc/shadow\"\nbuildpack = \"hone_mise\"\nname = \"tool-rust\"\n"
+        )
+        .is_err(),
+        "SharedLayerEntry must reject path-traversal handle"
+    );
+
+    // End-to-end host allowlist tamper check: well-formed unauthorized handles ("s999", "p01")
+    // as well as empty "" and upstream-like "sha256:..." must never inject unauthorized LayerBacking
+    // and must not crash analyzed.toml parsing.
+    let data = TempDir::new("inv21-tamper-data");
+    let ws = TempDir::new("inv21-tamper-ws");
+    let bp = TempDir::new("inv21-tamper-bp");
+    let elf = TempDir::new("inv21-tamper-elf");
+    write_fixture_buildpack(bp.path(), "hone/toy-jq", "0.1.0");
+    fs::write(ws.path().join(".jq-version"), "1.7\n").unwrap();
+    let creator_bin = write_fake_elf(elf.path(), "daypack-linux");
+
+    let rt = FakeRuntime::new(FakeScenario::ToyJq);
+    let daypack = Daypack::new(Store::new(data.path()), rt.clone());
+    let opts = BuildOptions {
+        workspace: ws.path().to_path_buf(),
+        overrides: CliBuildOverrides {
+            builder: None,
+            buildpacks: vec![bp.path().display().to_string()],
+            env: BTreeMap::new(),
+        },
+        share_mode: ShareMode::Bind,
+        quiet: true,
+        creator_mode: CreatorMode::Binary(creator_bin),
+    };
+    // Seed a valid shared layer first so warm builds exercise reuse/allowlist resolution.
+    let seeded = daypack.build(&opts).expect("seed build");
+    assert_eq!(seeded.manifest.layers.len(), 1);
+
+    for forged in [
+        "s999",
+        "p01",
+        "",
+        "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    ] {
+        rt.set_tamper_analyzed_sha(Some(forged.to_string()));
+        let res = daypack
+            .build(&opts)
+            .expect("tampered analyzed.toml sha must not fail build parsing");
+        rt.set_tamper_analyzed_sha(None);
+        assert!(
+            res.manifest.layers.is_empty(),
+            "forged analyzed.toml sha `{forged}` must never inject a LayerBacking"
+        );
+        // Re-seed clean manifest so the next loop iteration also enters the reuse path.
+        let clean = daypack.build(&opts).expect("re-seed clean build");
+        assert_eq!(clean.manifest.layers.len(), 1);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Property-Based Contract Suites (`INV-19`..`INV-21`)
+// ---------------------------------------------------------------------------
+
+mod validated_type_proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn valid_bp_segment() -> impl Strategy<Value = String> {
+        "[a-zA-Z0-9][a-zA-Z0-9._-]{0,15}"
+    }
+
+    fn valid_buildpack_id_str() -> impl Strategy<Value = String> {
+        prop::collection::vec(valid_bp_segment(), 1..=3)
+            .prop_map(|segs| segs.join("/"))
+            .prop_filter("exclude CNB reserved buildpack IDs", |s| {
+                !matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "app" | "config" | "generated" | "sbom"
+                )
+            })
+    }
+
+    fn valid_layer_name_str() -> impl Strategy<Value = String> {
+        "[a-zA-Z0-9][a-zA-Z0-9._-]{0,15}".prop_filter("exclude CNB reserved layer stems", |s| {
+            !matches!(s.as_str(), "store" | "launch" | "build")
+        })
+    }
+
+    fn valid_version_str() -> impl Strategy<Value = String> {
+        "[a-zA-Z0-9][a-zA-Z0-9._-]{0,15}"
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        // Checks INV-19: Valid CNB identifiers round-trip through Display/FromStr and BuildpackId::escaped() never fails and never contains '/'.
+        #[test]
+        fn prop_inv19_identifier_roundtrip_and_infallible_escape(
+            raw_bp in valid_buildpack_id_str(),
+            layer in valid_layer_name_str(),
+            version in valid_version_str(),
+            env_name in "[A-Z_][A-Z0-9_.]{0,15}",
+        ) {
+            let bp = BuildpackId::new(raw_bp.clone()).unwrap();
+            prop_assert_eq!(bp.as_str(), raw_bp.as_str());
+            prop_assert_eq!(bp.to_string().parse::<BuildpackId>().unwrap(), bp.clone());
+
+            let escaped = bp.escaped();
+            prop_assert!(!escaped.as_str().contains('/'));
+            prop_assert_eq!(escaped.as_str(), raw_bp.replace('/', "_"));
+            prop_assert_eq!(escaped.to_string().parse::<EscapedBuildpackId>().unwrap(), escaped);
+
+            let parsed_layer: LayerName = layer.parse().unwrap();
+            prop_assert_eq!(parsed_layer.as_str(), layer.as_str());
+
+            let parsed_ver: BuildpackVersion = version.parse().unwrap();
+            prop_assert_eq!(parsed_ver.as_str(), version.as_str());
+
+            let parsed_env: EnvVarName = env_name.parse().unwrap();
+            prop_assert_eq!(parsed_env.as_str(), env_name.as_str());
+        }
+
+        // Checks INV-19: Adversarial injections (slashes, NUL, dot/dotdot segments, '=', mixed-case reserved names) are always rejected with InvalidConfig.
+        #[test]
+        fn prop_inv19_adversarial_identifier_rejection(
+            prefix in "[a-zA-Z0-9_-]{1,8}",
+            suffix in "[a-zA-Z0-9_-]{1,8}",
+            case_mask in any::<u16>(),
+            reserved_idx in 0usize..4,
+        ) {
+            let with_slash = format!("{prefix}/{suffix}");
+            let with_nul = format!("{prefix}\0{suffix}");
+            let with_dotdot = format!("{prefix}/../{suffix}");
+            let with_eq = format!("{prefix}={suffix}");
+
+            prop_assert!(matches!(EscapedBuildpackId::new(&with_slash), Err(DaypackError::InvalidConfig(_))));
+            prop_assert!(matches!(LayerName::new(&with_slash), Err(DaypackError::InvalidConfig(_))));
+            prop_assert!(matches!(BuildpackVersion::new(&with_slash), Err(DaypackError::InvalidConfig(_))));
+            prop_assert!(matches!(EnvVarName::new(&with_slash), Err(DaypackError::InvalidConfig(_))));
+
+            prop_assert!(matches!(BuildpackId::new(&with_nul), Err(DaypackError::InvalidConfig(_))));
+            prop_assert!(matches!(EscapedBuildpackId::new(&with_nul), Err(DaypackError::InvalidConfig(_))));
+            prop_assert!(matches!(LayerName::new(&with_nul), Err(DaypackError::InvalidConfig(_))));
+            prop_assert!(matches!(BuildpackVersion::new(&with_nul), Err(DaypackError::InvalidConfig(_))));
+            prop_assert!(matches!(EnvVarName::new(&with_nul), Err(DaypackError::InvalidConfig(_))));
+
+            prop_assert!(matches!(BuildpackId::new(&with_dotdot), Err(DaypackError::InvalidConfig(_))));
+            prop_assert!(matches!(EnvVarName::new(&with_eq), Err(DaypackError::InvalidConfig(_))));
+
+            // Random-case CNB reserved buildpack IDs must always be rejected.
+            let base_reserved = ["app", "config", "generated", "sbom"][reserved_idx];
+            let mixed: String = base_reserved
+                .chars()
+                .enumerate()
+                .map(|(i, c)| {
+                    if (case_mask >> i) & 1 == 1 {
+                        c.to_ascii_uppercase()
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            prop_assert!(matches!(BuildpackId::new(&mixed), Err(DaypackError::InvalidConfig(_))));
+            prop_assert!(matches!(EscapedBuildpackId::new(&mixed), Err(DaypackError::InvalidConfig(_))));
+        }
+
+        // Checks INV-20: [u8; 32] SHA-256 types round-trip strictly through 64-char lowercase hex and preserve exact Ord parity (including shared-prefix byte vectors).
+        #[test]
+        fn prop_inv20_sha256_roundtrip_and_hex_ordering_parity(
+            a in any::<[u8; 32]>(),
+            b in any::<[u8; 32]>(),
+            shared_prefix_len in 0usize..32,
+            diff_a in any::<u8>(),
+            diff_b in any::<u8>(),
+        ) {
+            let da = LayerDigest::from_bytes(a);
+            let db = LayerDigest::from_bytes(b);
+            let ha = da.to_hex();
+            let hb = db.to_hex();
+
+            prop_assert_eq!(ha.len(), 64);
+            prop_assert!(ha.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')));
+            prop_assert_eq!(ha.parse::<LayerDigest>().unwrap(), da);
+            prop_assert_eq!(da.cmp(&db), ha.cmp(&hb));
+
+            // Shared-prefix pair exercises deeper byte comparisons beyond index 0.
+            let mut pa = a;
+            let mut pb = a;
+            pa[shared_prefix_len] = diff_a;
+            pb[shared_prefix_len] = diff_b;
+            let dpa = LayerDigest::from_bytes(pa);
+            let dpb = LayerDigest::from_bytes(pb);
+            prop_assert_eq!(dpa.cmp(&dpb), dpa.to_hex().cmp(&dpb.to_hex()));
+
+            let ma = MetadataHash::from_bytes(a);
+            prop_assert_eq!(ma.to_hex().parse::<MetadataHash>().unwrap(), ma);
+
+            let la = LstatTreeHash::from_bytes(a);
+            prop_assert_eq!(la.to_hex().parse::<LstatTreeHash>().unwrap(), la);
+        }
+
+        // Checks INV-20: Mutating any single character of valid 64-char lowercase hex to an invalid char, or altering length, is always rejected.
+        #[test]
+        fn prop_inv20_adversarial_digest_rejection(
+            bytes in any::<[u8; 32]>(),
+            pos in 0usize..64,
+            bad_char in prop_oneof![
+                Just('A'), Just('F'), Just('g'), Just('z'), Just('+'), Just('-'), Just('/'), Just(' '), Just('é')
+            ],
+            extra in "[0-9a-f]{1,8}",
+            drop_len in 1usize..=64,
+        ) {
+            let valid = LayerDigest::from_bytes(bytes).to_hex();
+            let mut mutated = String::with_capacity(65);
+            mutated.push_str(&valid[..pos]);
+            mutated.push(bad_char);
+            mutated.push_str(&valid[pos + 1..]);
+            prop_assert!(matches!(mutated.parse::<LayerDigest>(), Err(DaypackError::InvalidConfig(_))));
+            prop_assert!(matches!(mutated.parse::<MetadataHash>(), Err(DaypackError::InvalidConfig(_))));
+            prop_assert!(matches!(mutated.parse::<LstatTreeHash>(), Err(DaypackError::InvalidConfig(_))));
+
+            let too_long = format!("{valid}{extra}");
+            prop_assert!(matches!(too_long.parse::<LayerDigest>(), Err(DaypackError::InvalidConfig(_))));
+
+            let too_short = &valid[..64 - drop_len];
+            prop_assert!(matches!(too_short.parse::<LayerDigest>(), Err(DaypackError::InvalidConfig(_))));
+        }
+
+        // Checks INV-21: RestoreHandle strictly round-trips canonical "p<n>" / "s<n>" and any accepted arbitrary string equals its formatted output (bijection).
+        #[test]
+        fn prop_inv21_restore_handle_canonical_roundtrip(
+            is_shared in any::<bool>(),
+            n in any::<usize>(),
+            arbitrary in ".{0,32}",
+        ) {
+            let handle = if is_shared {
+                RestoreHandle::Shared(n)
+            } else {
+                RestoreHandle::Prior(n)
+            };
+            let prefix = if is_shared { 's' } else { 'p' };
+            let rendered = handle.to_string();
+            prop_assert_eq!(rendered.as_str(), format!("{prefix}{n}"));
+            prop_assert_eq!(rendered.parse::<RestoreHandle>().unwrap(), handle);
+
+            if let Ok(parsed) = arbitrary.parse::<RestoreHandle>() {
+                prop_assert_eq!(parsed.to_string(), arbitrary);
+            }
+        }
+    }
 }
